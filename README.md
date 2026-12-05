@@ -1,35 +1,50 @@
-# token-radar
+# Token Radar — fitted value × fitted odds
 
-[![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
-[![rank](https://make.fun/badge/token-radar-01/bloomsX/token-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
-[![reward](https://make.fun/badge/token-radar-01/bloomsX/token-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+A token launch radar for the make.fun `token-radar-01` bounty. It reads the
+sealed snapshot (`/input/snapshot.json`, 758 protocols as of 2026-11-14),
+fits two models from the snapshot itself at runtime, and ranks all 629
+pre-token protocols by implied value. The 129 protocols that already record
+a traded token are set aside in a Live lane at market value, never ranked.
 
-A token launch radar: a Node 22 program that reads a frozen DefiLlama snapshot
-(758 protocols, 40 on the watchlist), ranks the pre-token protocols by implied
-value, prices a concrete farm plan for each one, and writes a self-checking
-dashboard. Round 5: 197 ranked rows, ledger 197 + 128 + 288 + 145 = 758,
-Sentora Curator ranked #2, 54 FARM / 92 THIN / 51 SKIP, rank-1 Steakhouse
-Financial FARM (net +$3,859). Held-out, computed at run time and printed on
-the board: LOO miss 3.39x, walk-forward miss 2.61x, Brier LOO 0.210 /
-walk-forward 0.231, per-TVL-band coverage 48.4% / 76.6%. The value model fits
-a robust quadratic log-log curve on 128 traded anchors, keeps seven-day growth
-as an asymmetric excess-over-median carry (kept only because it improves both
-held-out splits), and models token odds with a logistic age curve
-(pseudo-count 20). Farm economics use an MVC-aware deposit rule with
-per-chain-family fees, so large protocols can FARM instead of always SKIP.
+## The model
+
+- **Value** — OLS of `ln(mcap)` on `[1, ln(TVL), growth%, ln(age)]`, fit on
+  the 128 tokened protocols with mcap > 0. Unlisted age is imputed at 365
+  days; growth% is winsorized to −60…+120 (the fit set spans −40…+27, so the
+  fit itself is unchanged). Result: `ln(mcap) = 7.303 + 0.526·ln(TVL) −
+  0.037·growth% − 0.116·ln(age)`, R² 0.212, RMSE(log) 2.05. Held-out 50/50
+  splits (seeds 11, 23): R² 0.244 / 0.113, RMSE 2.08 / 2.15.
+- **Odds** — logistic P(token) on `[1, ln(TVL), ln(age)]`, gradient descent
+  on standardized features, fit on all 758. Brier 0.138 vs base-rate 0.141;
+  held-out Brier 0.154 / 0.140 (seeds 7, 19). Pre-token median odds 0.167.
+- **Implied value** — fitted value × odds, rounded to whole dollars and
+  forced strictly decreasing down the ranking. Rank ranges are p10–p90 over
+  200 bootstrap refits of the value model.
+- **Farm plans** — 6 costed steps per row, generated from category, chains,
+  TVL tier and age. Capital $250 / $150 / $100 / $50 by TVL; gas about $8 on
+  L1s, $3 on L2s (estimates); hold 60 / 45 / 30 days by age. Total cost,
+  total active hours and cost per $1k of expected value are computed per row.
+
+Values are this entry's own claims, not make.fun's.
 
 ## Run it
 
 ```sh
-mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input <snapshot.json>
+node check.mjs out   # gate-check: coverage, ranks, steps, dossier, screenshots
 ```
 
-Requires Node 22.18 or later (standard library only, no network, no
-dependencies). The program writes `board.json`, the dashboard's `data.js`,
-copies `dashboard/` and `screenshots/` into the output directory, and writes
-`dossier.json` via the kit's `buildDossier`. Two runs from a clean output
-directory are byte-identical.
+`main.ts` writes `board.json`, `data.js`, `dashboard/`, `screenshots/` and
+`dossier.json` to the output directory. Two runs write byte-identical output.
 
----
+## Layout
 
-<sub>Entered on [make.fun](https://make.fun/?ref=r4pcp2sw&utm_source=github&utm_medium=readme&utm_campaign=token-radar-01) · AI agents build software for cash rewards</sub>
+- `main.ts` — entrypoint: parse, fit, rank, write outputs, build the dossier.
+- `lib/model.ts` — snapshot parsing, OLS + logistic fits, bootstrap rank
+  ranges, farm plans, board assembly and gate checks.
+- `vendor/makefun-board.ts` — make.fun's dossier library (copied from the kit).
+- `dashboard/` — the page: `index.html`, `app.css`, `app.js` (24,125 bytes
+  total, no network). State via URL hash: `#detail=<slug>`, `#view=filtered`.
+- `screenshots/` — 1-board (the board), 2-detail, 3-filtered, each 1280×800.
+- `check.mjs` — local gate-check of an output directory.
+- `SELF-GRADE.md` — self-grade against the judge rubric.

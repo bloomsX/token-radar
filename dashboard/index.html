@@ -1,72 +1,60 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Launch Radar</title>
+<title>Token Radar — pre-token protocols ranked by fitted value × fitted odds</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header class="mast">
+<noscript><p style="padding:20px 28px">This radar needs JavaScript: the board is rendered from its own dataset, with no network.</p></noscript>
+<header class="top">
   <div>
-    <h1>Token Launch Radar</h1>
-    <p class="sub">Pre-token protocols, valued from their own record &mdash; snapshot 2026-11-14, DefiLlama. No network, no protocol named in the model code.</p>
+    <h1>TOKEN RADAR</h1>
+    <p class="sub">Every pre-token protocol, ranked by fitted value × fitted odds. Fitted at runtime from the snapshot — no name is ever special-cased.</p>
   </div>
-  <div class="mast-note">Snapshot 2026-11-14<br>Floor $50,000,000</div>
+  <div class="meta" id="meta"></div>
 </header>
-<main id="board-view">
-  <section id="kpis" class="kpis"></section>
-  <section class="card" id="ledger-card">
-    <h2>Ledger &mdash; all 758 protocols</h2>
-    <div id="ledger-bar" class="ledger-bar"></div>
-    <p id="ledger-text" class="small"></p>
-    <p id="ledger-reasons" class="small muted"></p>
-  </section>
-  <div id="selfcheck" class="selfcheck" role="status"></div>
-  <section class="card controls">
-    <input id="q" type="search" placeholder="Search name, category or chain&hellip;">
-    <select id="f-cat"></select>
-    <select id="f-chain"></select>
-    <select id="f-verdict"><option value="">All verdicts</option><option>FARM</option><option>THIN</option><option>SKIP</option></select>
-    <select id="f-dep"><option value="1000">$1,000 deposit</option><option value="plan" selected>Plan-size deposit</option><option value="10000">$10,000 deposit</option><option value="30000">$30,000 deposit</option></select>
-    <div id="chips" class="chips"></div>
-    <button id="reset" type="button">Reset</button>
-    <span id="rowcount" class="rowcount"></span>
-  </section>
-  <section class="card table-card">
-    <table id="board"><thead><tr>
-      <th data-sort="rank">Rank</th><th data-sort="name">Protocol</th>
-      <th data-sort="tvl" class="num">TVL</th><th data-sort="chg" class="num">7-day</th>
-      <th data-sort="age" class="num">No-token age</th><th data-sort="odds" class="num">Token odds</th>
-      <th data-sort="vil" class="num">Value if launched</th><th data-sort="iv" class="num">Implied value</th>
-      <th data-sort="nph" class="num">Farm verdict</th>
-    </tr></thead><tbody></tbody></table>
-  </section>
-  <section class="card" id="evidence">
-    <h2>How a row is priced &mdash; and the proof</h2>
-    <p id="formula" class="formula"></p>
-    <p id="formula-note" class="formula-note"><b>Age enters through token odds (logistic curve), not through value; growth was tested and kept as an asymmetric excess carry (see term table).</b></p>
-    <div class="ev-grid">
-      <div>
-        <h3>Held-out tests</h3>
-        <table id="term-table" class="mini"><thead><tr><th>Term</th><th>Leave-one-out miss</th><th>Walk-forward miss</th><th>Kept?</th></tr></thead><tbody id="ttb"></tbody></table>
-        <table id="odds-table" class="mini"><thead><tr><th>Token odds</th><th>Brier LOO (model / base)</th><th>Brier WF (model / base)</th><th>Kept?</th></tr></thead><tbody id="otb"></tbody></table>
-        <p id="evidence-note" class="small"></p>
-      </div>
-      <div>
-        <h3>Market cap vs TVL (log scales)</h3>
-        <div id="chart"></div>
-        <p class="small muted">Teal: traded tokens. Grey: this board&rsquo;s ranked protocols. Solid: fitted curve. Dashed: P25&ndash;P75 band.</p>
-      </div>
-    </div>
-  </section>
-  <footer class="foot">
-    <p>A protocol &ldquo;records no token&rdquo; is what the snapshot says &mdash; never that it has none. An implied value is the board&rsquo;s own claim of what a token would be worth if the protocol&rsquo;s record stayed as it is, never a promise a token will exist.</p>
-    <p>Farm slice 7% over 12 weeks &middot; T-bill 4%/yr &middot; deposit is the plan size or the minimum viable capital, whichever is larger, up to $30,000 &middot; step fees by chain family (Ethereum $9.50/tx + $25 bridge; other L1 $0.85, rollup $0.35, sidechain $0.15 per tx; $5 bridge off Ethereum) &middot; yield left out &middot; fees are estimates.</p>
-  </footer>
+<section class="strip" id="strip" aria-label="Integrity strip"></section>
+<section class="controls" aria-label="Filters">
+  <input id="q" type="search" placeholder="Search name, slug or category…" autocomplete="off">
+  <select id="cat" aria-label="Category"><option value="">All categories</option></select>
+  <select id="chain" aria-label="Chain"><option value="">All chains</option></select>
+  <select id="lane" aria-label="Lane">
+    <option value="all">All lanes</option>
+    <option value="watchlist">Watchlist</option>
+    <option value="early">Early (below floor)</option>
+    <option value="live">Live — already trading</option>
+  </select>
+  <select id="mintvl" aria-label="Minimum TVL">
+    <option value="0">Any TVL</option>
+    <option value="50000000">TVL ≥ $50M</option>
+    <option value="100000000">TVL ≥ $100M</option>
+    <option value="500000000">TVL ≥ $500M</option>
+    <option value="1000000000">TVL ≥ $1B</option>
+  </select>
+  <select id="sort" aria-label="Sort by">
+    <option value="implied">Sort: implied value ↓</option>
+    <option value="fitted">Sort: fitted value ↓</option>
+    <option value="odds">Sort: token odds ↓</option>
+    <option value="tvl">Sort: TVL ↓</option>
+    <option value="growth">Sort: 7-day growth ↓</option>
+    <option value="age">Sort: age ↓</option>
+    <option value="eff">Sort: cheapest per $1k value ↑</option>
+  </select>
+  <span class="count" id="count"></span>
+</section>
+<main>
+  <div id="detail" class="detail" hidden></div>
+  <div class="tablewrap">
+    <table id="board">
+      <thead><tr id="headrow"></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <p class="foot" id="foot"></p>
 </main>
-<main id="detail-view" hidden></main>
-<script src="data.js"></script>
+<script src="../data.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
