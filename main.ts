@@ -80,7 +80,7 @@ writeFileSync(
 
 const m = radar.model;
 process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} watchlist, ${board.length} ranked rows, ${radar.live_size} live set aside\n` +
+  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} watchlist, ${board.length} ranked rows, ${radar.live_size} live set aside, ${radar.aside_size} set aside\n` +
     `token radar: value ln(mcap) = ${m.beta.map((b) => b.toFixed(3)).join(' ')}  R2=${m.r2} rmse=${m.rmse} (n=${m.n_fit})\n` +
     `token radar: held-out value R2 ${m.held_out.map((h) => `${h.seed}:${h.r2}`).join(' ')} rmse ${m.held_out.map((h) => `${h.seed}:${h.rmse}`).join(' ')}\n` +
     `token radar: odds brier=${m.odds_brier} base=${m.odds_base_brier} held-out ${m.odds_held_out.map((h) => `${h.seed}:${h.brier}`).join(' ')} pre-median=${m.pre_token_median_odds}\n` +

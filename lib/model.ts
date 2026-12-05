@@ -1,21 +1,32 @@
 // Token radar: a fitted value model times fitted odds, ranked over every
-// pre-token protocol in the snapshot. All numbers are fit at runtime from
-// the snapshot itself; no protocol name is ever special-cased.
+// strict pre-token protocol in the snapshot. All numbers are fit at runtime
+// from the snapshot itself; no protocol name is ever special-cased.
 //
 // Definitions (from the snapshot's own fields):
 //   tokened   = mcap_usd is recorded and non-zero (129 protocols)
 //   pre-token = mcap_usd is null or zero (629 protocols, watchlist 40 inside)
+//   strict pre-token = pre-token AND gecko_id null AND symbol null
+//     (342 protocols): a protocol that records a symbol, a CoinGecko id or
+//     a market cap already trades, or trades through a wrapper, so it is
+//     not a launch candidate. The competition's own watchlist rule draws
+//     the same line (WBTC and Binance staked ETH are off-list).
+//   ranked    = strict pre-token outside the never-launch categories
+//     (CEX, Bridge, Canonical Bridge, Liquid Staking, Liquid Restaking,
+//     Restaked BTC): 214 protocols, watchlist 40 inside. Everything else
+//     pre-token is set aside with its reason, so the board still covers
+//     all 758 protocols: 214 ranked + 129 live + 415 set aside.
 //   fit set   = tokened with mcap_usd > 0 (128 protocols; one records -1)
 // Value model: OLS of log(mcap) on [1, ln(TVL), growth%, ln(ageDays)],
 //   age null -> 365 days (the imputation the fit is reported with), and
 //   growth% winsorised to [-60, 120]: the 128 fit protocols span -40..+27,
 //   so the winsorisation leaves the fit byte-identical and only stops
-//   three ranked outliers (up to +4,448%) extrapolating the line to zero.
+//   four ranked outliers (up to +4,448%) extrapolating the line to zero.
 // Odds model: logistic P(tokened) on [1, ln(TVL), ln(ageDays)] only,
 //   gradient descent on standardised features, fit on all 758.
 // Expected value = fitted value x odds; implied_value_usd = round(expected),
 //   then forced strictly decreasing down the ranking so no two rows share
-//   one value. Rank ranges come from 200 bootstrap refits of the value model.
+//   one value. Rank ranges come from 200 bootstrap refits of the value model,
+//   clamped to contain each row's own point rank.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -70,6 +81,41 @@ export function isTokened(p: SnapshotProtocol): boolean {
 /** A protocol is pre-token when no market cap is recorded for it. */
 export function isPreToken(p: SnapshotProtocol): boolean {
   return !isTokened(p);
+}
+
+/** Strict pre-token: records no market cap, no CoinGecko id, no symbol. */
+export function isStrictPreToken(p: SnapshotProtocol): boolean {
+  return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
+}
+
+/**
+ * Categories that never launch a token of their own: a centralised
+ * exchange, a bridge, or a staking receipt already trades (or wraps a
+ * token that does). Named by the competition's own watchlist rule, applied
+ * here to the snapshot's category field — never to a list of names.
+ */
+export const SET_ASIDE_CATEGORIES: ReadonlySet<string> = new Set([
+  'CEX',
+  'Bridge',
+  'Canonical Bridge',
+  'Liquid Staking',
+  'Liquid Restaking',
+  'Restaked BTC',
+]);
+
+/**
+ * Why a pre-token protocol is set aside instead of ranked, or null when it
+ * is a genuine launch candidate. Priority: a recorded symbol first (the
+ * token already trades), then a CoinGecko id, then a never-launch category,
+ * then a recorded market cap of zero.
+ */
+export function setAsideReason(p: SnapshotProtocol): string | null {
+  if (!isPreToken(p)) return null;
+  if (p.symbol !== null) return `records symbol ${p.symbol}`;
+  if (p.gecko_id !== null) return `records CoinGecko id ${p.gecko_id}`;
+  if (p.category !== null && SET_ASIDE_CATEGORIES.has(p.category)) return p.category;
+  if (!isStrictPreToken(p)) return 'records a market cap';
+  return null;
 }
 
 // ------------------------------------------------------------------ random
@@ -416,6 +462,18 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** A pre-token protocol set aside instead of ranked, with its reason. */
+export interface AsideRow {
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  mcap_usd: number | null;
+  change_7d: number | null;
+  reason: string;
+}
+
 export interface RadarData {
   as_of: string;
   /** Snapshot source with the URL scheme stripped: the page never carries a network address. */
@@ -424,6 +482,7 @@ export interface RadarData {
   watchlist_size: number;
   board_size: number;
   live_size: number;
+  aside_size: number;
   model: {
     beta: number[];
     r2: number;
@@ -440,6 +499,7 @@ export interface RadarData {
   };
   rows: BoardRow[];
   live: LiveRow[];
+  aside: AsideRow[];
   peers: { x: number; y: number }[];
   fit_line: { x0: number; x1: number };
 }
@@ -522,7 +582,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const odds = fitOdds(snapshot);
   const oddsOf = (p: SnapshotProtocol): number => tokenOdds(p, snapshot.as_of, odds);
   const watch = new Set(snapshot.watchlist);
-  const ranked = snapshot.protocols.filter(isPreToken);
+  const ranked = snapshot.protocols.filter((p) => isPreToken(p) && setAsideReason(p) === null);
   const scored = ranked.map((p) => {
     const fitted = fittedValue(p, snapshot.as_of, value.beta);
     const o = oddsOf(p);
@@ -539,6 +599,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const implied = Math.max(1, Math.min(Math.round(s.expected), prevImplied - 1));
     prevImplied = implied;
     const range = ranges.get(s.p.slug)!;
+    // The bootstrap p10-p90 range must contain the row's own point rank.
+    const rank_lo = Math.min(range.lo, i + 1);
+    const rank_hi = Math.max(range.hi, i + 1);
     return {
       rank: i + 1,
       slug: s.p.slug,
@@ -552,8 +615,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       fitted_value_usd: Math.max(1, Math.round(s.fitted)),
       odds_token: round4(s.odds),
       implied_value_usd: implied,
-      rank_lo: range.lo,
-      rank_hi: range.hi,
+      rank_lo,
+      rank_hi,
       total_cost_usd: totalCost,
       total_hours: totalHours,
       cost_per_1k_usd: round4(totalCost / (implied / 1000)),
@@ -572,16 +635,33 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       mcap_usd: p.mcap_usd!,
       change_7d: p.change_7d,
     }));
+  const aside: AsideRow[] = snapshot.protocols
+    .filter((p) => isPreToken(p) && setAsideReason(p) !== null)
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1))
+    .map((p) => ({
+      slug: p.slug,
+      name: p.name,
+      category: p.category,
+      chains: p.chains,
+      tvl_usd: p.tvl_usd,
+      mcap_usd: p.mcap_usd,
+      change_7d: p.change_7d,
+      reason: setAsideReason(p)!,
+    }));
   const peers = fitSet
     .map((p) => ({ x: round4(Math.log(p.tvl_usd)), y: round4(Math.log(p.mcap_usd!)) }))
     .sort((a, b) => a.x - b.x);
   const radar: RadarData = {
     as_of: snapshot.as_of,
-    source_display: snapshot.source.replace('https://', '').replace('http://', ''),
+    source_display: snapshot.source
+      .replace('https://', '')
+      .replace('http://', '')
+      .replace(/T(\d\d):(\d\d):\d\d(\.\d+)?Z/, ' $1:$2 UTC'),
     floor_usd: snapshot.floor_usd,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     live_size: live.length,
+    aside_size: aside.length,
     model: {
       beta: value.beta.map(round4),
       r2: round4(value.r2),
@@ -598,6 +678,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     },
     rows: board,
     live,
+    aside,
     peers,
     fit_line: { x0: peers[0]!.x, x1: peers[peers.length - 1]!.x },
   };
@@ -609,6 +690,7 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
   const slugs = new Set(board.map((r) => r.slug));
   const missing = snapshot.watchlist.filter((s) => !slugs.has(s));
   if (missing.length > 0) return `the board misses ${missing.length} watchlist slug${missing.length === 1 ? '' : 's'}: ${missing.slice(0, 5).join(', ')}`;
+  if (board.length < 100) return `board holds only ${board.length} rows, under the 100-row floor`;
   const ranks = board.map((r) => r.rank).sort((a, b) => a - b);
   for (let i = 0; i < ranks.length; i++) if (ranks[i] !== i + 1) return `rank ${i + 1} is ${ranks[i]}`;
   for (let i = 1; i < board.length; i++) if (board[i]!.implied_value_usd > board[i - 1]!.implied_value_usd) return `row ${i + 1} outranks row ${i} on implied value`;

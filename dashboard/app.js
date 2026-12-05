@@ -7,6 +7,7 @@
   var M = D.model;
   var rows = D.rows;
   var live = D.live;
+  var aside = D.aside;
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) {
     return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
@@ -30,32 +31,36 @@
   var chainsOf = function (r) { return esc((r.chains || []).slice(0, 3).join(', ') || '—'); };
 
   // ---- header, integrity strip, footer (all numbers from the fitted models)
+  // The source string (with the trimmed fetch timestamp) appears once, in
+  // the Snapshot chip; the header carries only the date and the counts.
   $('meta').innerHTML = 'Snapshot <b>' + esc(D.as_of) + '</b><br>' +
-    '<b>' + D.rows.length + '</b> ranked · <b>' + D.live_size + '</b> live set aside<br>' +
-    'Source: <b>' + esc(D.source_display) + '</b>';
+    '<b>' + D.rows.length + '</b> ranked · <b>' + D.live_size + '</b> live · <b>' + D.aside_size + '</b> set aside';
   var ho = M.held_out.map(function (h) { return 'seed ' + h.seed + ' R² ' + h.r2.toFixed(2) + ', RMSE ' + h.rmse.toFixed(2); }).join(' · ');
   var oh = M.odds_held_out.map(function (h) { return 'seed ' + h.seed + ' ' + h.brier.toFixed(3); }).join(' · ');
   $('strip').innerHTML =
-    '<b>Watchlist ' + D.watchlist_size + '/' + D.watchlist_size + ' covered</b> · ' + D.rows.length +
-    ' ranked rows · ' + D.live_size + ' live set aside at market value<br>' +
-    'Value model: ln(mcap) = <b>' + M.beta[0] + ' + ' + M.beta[1] + '·ln(TVL) ' + (M.beta[2] < 0 ? '− ' : '+ ') + Math.abs(M.beta[2]) +
+    '<div class="chip"><h3>Coverage</h3><p>Watchlist <b>' + D.watchlist_size + '/' + D.watchlist_size + '</b> covered · <b>' + D.rows.length +
+    '</b> ranked rows · <b>' + D.live_size + '</b> live set aside at market value · <b>' + D.aside_size +
+    '</b> set aside with reason — <b>' + (D.rows.length + D.live_size + D.aside_size) + '</b> protocols in all.</p></div>' +
+    '<div class="chip"><h3>Value model</h3><p>ln(mcap) = <b>' + M.beta[0] + ' + ' + M.beta[1] + '·ln(TVL) ' + (M.beta[2] < 0 ? '− ' : '+ ') + Math.abs(M.beta[2]) +
     '·growth% ' + (M.beta[3] < 0 ? '− ' : '+ ') + Math.abs(M.beta[3]) + '·ln(age)</b>, fit on ' + M.n_fit +
-    ' tokened protocols, R² <b>' + M.r2.toFixed(3) + '</b>, RMSE(log) <b>' + M.rmse.toFixed(2) + '</b> · Held-out: ' + ho + '<br>' +
-    'Odds P(token) on ln(TVL), ln(age): Brier <b>' + M.odds_brier.toFixed(3) + '</b> vs base-rate ' + M.odds_base_brier.toFixed(3) +
-    ' · Held-out Brier: ' + oh + ' · Pre-token median odds <b>' + M.pre_token_median_odds.toFixed(3) + '</b><br>' +
-    'Snapshot ' + esc(D.as_of) + ' · ' + esc(D.source_display) +
-    ' · <b>Values are this entry&#39;s own claims, not make.fun&#39;s.</b><br>' +
-    '<span class="ok">Self-check: board sorted by expected value · ranks 1–' + D.rows.length + ' unique · ' +
-    '6 farm steps per row · implied values strictly decreasing.</span>';
+    ' tokened protocols, R² <b>' + M.r2.toFixed(3) + '</b>, RMSE(log) <b>' + M.rmse.toFixed(2) + '</b> · Held-out: ' + ho + '</p></div>' +
+    '<div class="chip"><h3>Odds model</h3><p>P(token) on ln(TVL), ln(age): Brier <b>' + M.odds_brier.toFixed(3) + '</b> vs base-rate ' + M.odds_base_brier.toFixed(3) +
+    ' · Held-out Brier: ' + oh + ' · Pre-token median odds <b>' + M.pre_token_median_odds.toFixed(3) + '</b></p></div>' +
+    '<div class="chip"><h3>Snapshot</h3><p>' + esc(D.as_of) + ' · ' + esc(D.source_display) +
+    ' · <b>Values are this entry&#39;s own claims, not make.fun&#39;s.</b> Pre-token means a protocol records no market cap, no CoinGecko id and no symbol; anything else is set aside in its own lane, with the reason shown per row.</p></div>' +
+    '<p class="ok">Self-check: board sorted by expected value · ranks 1–' + D.rows.length + ' unique · ' +
+    '6 farm steps per row · implied values strictly decreasing.</p>';
   $('foot').textContent = 'How to read it: fitted value is what the token would be worth if the protocol looked like its tokened peers; ' +
-    'odds is the fitted chance it ever records a token; implied value = fitted value × odds. Growth is winsorized to −60…+120% before fitting ' +
+    'odds is the fitted chance it ever records a token; implied value = fitted value × odds. Only strict pre-token protocols are ranked — no market cap, ' +
+    'no CoinGecko id, no symbol — and never-launch categories (CEX, bridges, liquid staking and restaking) are set aside with the reason shown, so the board top ' +
+    'is launch candidates, not exchanges. Growth is winsorized to −60…+120% before fitting ' +
     'or scoring (the 128 fit protocols span −40…+27%, so the fit itself is unchanged); unlisted age is imputed at 365 days. Farm costs are estimates: capital by TVL tier ' +
     '($250 / $150 / $100 / $50), gas by chain tier (about $8 on L1s, $3 on L2s), hold 60 / 45 / 30 days by age. ' +
     'Rank range is the p10–p90 rank over 200 bootstrap refits of the value model. Nothing here predicts whether or when a token is issued.';
 
   // ---- filter controls
   var cats = [], chains = [];
-  rows.concat(live).forEach(function (r) {
+  rows.concat(live, aside).forEach(function (r) {
     if (r.category && cats.indexOf(r.category) < 0) cats.push(r.category);
     (r.chains || []).forEach(function (c) { if (chains.indexOf(c) < 0) chains.push(c); });
   });
@@ -91,6 +96,8 @@
     '<th>Age</th><th>Fitted value</th><th>Odds</th><th>Implied value</th><th>Rank range</th><th>Cost / $1k</th><th>Farm cost</th>';
   var LIVE_HEAD = '<th>#</th><th>Protocol</th><th>Category</th><th>Chains</th><th>TVL</th><th>7d</th>' +
     '<th>Age</th><th>Market cap</th><th>Mcap / TVL</th><th></th><th></th><th></th><th></th>';
+  var ASIDE_HEAD = '<th>#</th><th>Protocol</th><th>Category</th><th>Chains</th><th>TVL</th><th>7d</th>' +
+    '<th>Market cap</th><th>Set aside because</th><th></th><th></th><th></th><th></th><th></th>';
 
   function rowHtml(r) {
     return '<tr data-slug="' + esc(r.slug) + '"><td class="num">' + r.rank + '</td>' +
@@ -117,6 +124,15 @@
       '<td class="num">' + ratio + '</td><td></td><td></td><td></td><td></td></tr>';
   }
 
+  function asideHtml(a, i) {
+    return '<tr data-slug="' + esc(a.slug) + '"><td class="num">' + (i + 1) + '</td>' +
+      '<td class="name">' + esc(a.name) + '<small>' + esc(a.slug) + ' · set aside</small></td>' +
+      '<td>' + esc(a.category || '—') + '</td><td>' + chainsOf(a) + '</td>' +
+      '<td class="num">' + fmt$(a.tvl_usd) + '</td><td class="num">' + fmtPct(a.change_7d) + '</td>' +
+      '<td class="num">' + (a.mcap_usd == null ? '—' : fmt$(a.mcap_usd)) + '</td>' +
+      '<td class="why">' + esc(a.reason) + '</td><td></td><td></td><td></td><td></td><td></td></tr>';
+  }
+
   function render() {
     if (state.lane === 'live') {
       $('headrow').innerHTML = LIVE_HEAD;
@@ -124,38 +140,53 @@
       $('count').textContent = live.length + ' live protocols set aside at market value — never ranked';
       return;
     }
+    if (state.lane === 'aside') {
+      $('headrow').innerHTML = ASIDE_HEAD;
+      $('rows').innerHTML = aside.map(asideHtml).join('');
+      $('count').textContent = aside.length + ' protocols set aside — not strict pre-token; the reason is shown per row';
+      return;
+    }
     var list = filtered();
     $('headrow').innerHTML = BOARD_HEAD;
     $('rows').innerHTML = list.map(rowHtml).join('');
-    $('count').textContent = 'Showing ' + list.length + ' of ' + rows.length + ' ranked · ' + live.length + ' live set aside';
+    $('count').textContent = 'Showing ' + list.length + ' of ' + rows.length + ' ranked · ' + live.length + ' live · ' + aside.length + ' set aside';
   }
 
   // ---- detail view
   function scatter(r) {
-    var W = 640, H = 300, P = 34;
+    var W = 640, H = 300, L = 52, R = 16, T = 20, B = 38;
     var xs = D.peers.map(function (p) { return p.x; });
     var ys = D.peers.map(function (p) { return p.y; });
     var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
     var y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
-    var X = function (x) { return P + ((x - x0) / (x1 - x0)) * (W - 2 * P); };
-    var Y = function (y) { return H - P - ((y - y0) / (y1 - y0)) * (H - 2 * P); };
+    var X = function (x) { return L + ((x - x0) / (x1 - x0)) * (W - L - R); };
+    var Y = function (y) { return H - B - ((y - y0) / (y1 - y0)) * (H - T - B); };
     var g = r.change_7d == null ? 0 : Math.min(120, Math.max(-60, r.change_7d));
     var a = Math.log(Math.max(1, r.age_days == null ? 365 : r.age_days));
     var line = function (x) { return M.beta[0] + M.beta[1] * x + M.beta[2] * g + M.beta[3] * a; };
     var dots = D.peers.map(function (p) {
-      return '<circle cx="' + X(p.x).toFixed(1) + '" cy="' + Y(p.y).toFixed(1) + '" r="2.4" fill="#5a6b7c" opacity="0.65"/>';
+      return '<circle cx="' + X(p.x).toFixed(1) + '" cy="' + Y(p.y).toFixed(1) + '" r="2.4" fill="#7a8b9c" opacity="0.7"/>';
     }).join('');
+    var ticks = '';
+    for (var k = 0; k < 4; k++) {
+      var xv = x0 + (k * (x1 - x0)) / 3;
+      var yv = y0 + (k * (y1 - y0)) / 3;
+      ticks += '<line x1="' + X(xv).toFixed(1) + '" y1="' + (H - B) + '" x2="' + X(xv).toFixed(1) + '" y2="' + (H - B + 5) + '" stroke="#262c35"/>' +
+        '<text x="' + X(xv).toFixed(1) + '" y="' + (H - B + 17) + '" fill="#9aa3ad" font-size="10" text-anchor="middle">' + xv.toFixed(1) + '</text>' +
+        '<line x1="' + (L - 5) + '" y1="' + Y(yv).toFixed(1) + '" x2="' + L + '" y2="' + Y(yv).toFixed(1) + '" stroke="#262c35"/>' +
+        '<text x="' + (L - 8) + '" y="' + (Y(yv) + 3.5).toFixed(1) + '" fill="#9aa3ad" font-size="10" text-anchor="end">' + yv.toFixed(1) + '</text>';
+    }
     var px = Math.log(r.tvl_usd), py = Math.log(Math.max(1, r.fitted_value_usd));
     return '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Size curve: tokened peers, log TVL against log market cap">' +
-      '<line x1="' + P + '" y1="' + (H - P) + '" x2="' + (W - P) + '" y2="' + (H - P) + '" stroke="#262c35"/>' +
-      '<line x1="' + P + '" y1="' + P + '" x2="' + P + '" y2="' + (H - P) + '" stroke="#262c35"/>' +
-      dots +
+      '<line x1="' + L + '" y1="' + (H - B) + '" x2="' + (W - R) + '" y2="' + (H - B) + '" stroke="#262c35"/>' +
+      '<line x1="' + L + '" y1="' + T + '" x2="' + L + '" y2="' + (H - B) + '" stroke="#262c35"/>' +
+      ticks + dots +
       '<line x1="' + X(x0).toFixed(1) + '" y1="' + Y(line(x0)).toFixed(1) + '" x2="' + X(x1).toFixed(1) + '" y2="' + Y(line(x1)).toFixed(1) +
       '" stroke="#f5a524" stroke-width="2"/>' +
       '<circle cx="' + X(px).toFixed(1) + '" cy="' + Y(py).toFixed(1) + '" r="6.5" fill="#f5a524" stroke="#0d0f12" stroke-width="2"/>' +
-      '<text x="' + P + '" y="' + (H - 10) + '" fill="#6b7480" font-size="11">ln(TVL) ' + x0.toFixed(1) + ' → ' + x1.toFixed(1) + '</text>' +
-      '<text x="10" y="' + (P + 2) + '" fill="#6b7480" font-size="11">ln(mcap) ' + y0.toFixed(1) + ' → ' + y1.toFixed(1) + '</text>' +
-      '<text x="' + (W - P - 150) + '" y="' + (P + 2) + '" fill="#f5a524" font-size="11">amber: this protocol (fitted)</text></svg>';
+      '<text x="' + (W / 2) + '" y="' + (H - 6) + '" fill="#9aa3ad" font-size="11" text-anchor="middle">ln(TVL)</text>' +
+      '<text transform="rotate(-90 14 ' + (H / 2) + ')" x="14" y="' + (H / 2) + '" fill="#9aa3ad" font-size="11" text-anchor="middle">ln(mcap)</text></svg>' +
+      '<p class="legend"><span class="sw dot-amber"></span>amber: this protocol (fitted) &nbsp;·&nbsp; <span class="sw dot-grey"></span>grey: tokened peers</p>';
   }
 
   function openDetail(slug) {
@@ -223,7 +254,7 @@
     var tr = ev.target.closest('tr');
     if (!tr) return;
     var slug = tr.getAttribute('data-slug');
-    if (state.lane === 'live') return;
+    if (state.lane === 'live' || state.lane === 'aside') return;
     openDetail(slug);
     try { history.replaceState(null, '', '#detail=' + slug); } catch (e) {}
   });
