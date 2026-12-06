@@ -4,7 +4,7 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildDossier } from './vendor/makefun-board.ts';
-import { isPreToken, parseSnapshot, setAsideReason } from './lib/model.ts';
+import { farmVerdict, isPreToken, parseSnapshot, setAsideReason } from './lib/model.ts';
 
 const outDir = process.argv[2] ?? 'out';
 const snapPath = process.argv[3] ?? '/home/hatch/workspace/makefun/token-radar-01-kit/input/snapshot.json';
@@ -61,8 +61,92 @@ check(
   }),
 );
 check('data.js peers are the 128 fit protocols', radar.peers.length === 128, `${radar.peers.length} peers`);
-check('model beta near locked fit', Math.abs(radar.model.beta[0] - 7.3) < 0.05 && Math.abs(radar.model.beta[1] - 0.53) < 0.02);
-check('model R2 near 0.21', Math.abs(radar.model.r2 - 0.21) < 0.02, `R2=${radar.model.r2}`);
+check('model beta near locked fit', Math.abs(radar.model.beta[0] - 7.71) < 0.05 && Math.abs(radar.model.beta[1] - 0.48) < 0.02, `beta0=${radar.model.beta[0]} beta1=${radar.model.beta[1]}`);
+check('model R2 near 0.24', Math.abs(radar.model.r2 - 0.24) < 0.02, `R2=${radar.model.r2}`);
+// Gap A + B invariants: odds informative and used in ranking (fitted x
+// odds), value model is the ridge (no growth/age), walk-forward miss.
+check('odds model flagged INFORMATIVE (used in ranking)', radar.model.odds_uninformative === false);
+check(
+  'odds beats base rate on both CV held-out splits',
+  radar.model.odds_held_out.every((h) => h.brier < h.base_brier),
+  JSON.stringify(radar.model.odds_held_out),
+);
+check(
+  'odds beats base rate on walk-forward',
+  radar.model.odds_walk_forward.brier < radar.model.odds_walk_forward.base_brier,
+  `${radar.model.odds_walk_forward.brier} vs base ${radar.model.odds_walk_forward.base_brier}`,
+);
+check(
+  'shuffled-growth control does not beat the real odds model',
+  radar.model.odds_control.brier >= radar.model.odds_brier,
+  `control ${radar.model.odds_control.brier} vs real ${radar.model.odds_brier}`,
+);
+check(
+  'odds fit on dated peers only (645)',
+  radar.model.odds_n_peers === 645,
+  `${radar.model.odds_n_peers} peers`,
+);
+check(
+  'value walk-forward miss under x5 (was x9.46 with growth+age)',
+  radar.model.walk_forward.miss < 5,
+  `WF miss x${radar.model.walk_forward.miss}`,
+);
+check(
+  'value term tests: growth and age rejected, size+ridge kept',
+  radar.model.term_tests.some((t) => t.term.includes('growth') && t.kept === false) &&
+    radar.model.term_tests.some((t) => t.term.includes('ln(age)') && t.kept === false) &&
+    radar.model.term_tests.some((t) => t.term.includes('size curve') && t.kept === true),
+  JSON.stringify(radar.model.term_tests.map((t) => `${t.term}:${t.kept}`)),
+);
+check('smearing factor present and > 1 (median labelling)', typeof radar.model.smearing === 'number' && radar.model.smearing > 1, `smearing=${radar.model.smearing}`);
+check(
+  'n_fit + n_fit_excluded === live lane',
+  radar.model.n_fit + radar.model.n_fit_excluded === radar.live.length,
+  `${radar.model.n_fit} + ${radar.model.n_fit_excluded} = ${radar.model.n_fit + radar.model.n_fit_excluded} vs live ${radar.live.length}`,
+);
+check(
+  'fit_excluded names autofinance (mcap -1)',
+  Array.isArray(radar.model.fit_excluded) && radar.model.fit_excluded.some((x) => x.slug === 'autofinance' && x.mcap_usd === -1),
+  JSON.stringify(radar.model.fit_excluded),
+);
+check('every row has odds in (0, 1] (informative, fitted x odds)', rows.every((r) => r.odds_token > 0 && r.odds_token <= 1));
+check('every row has a FARM / WATCH / SKIP verdict', rows.every((r) => r.farm_verdict === 'FARM' || r.farm_verdict === 'WATCH' || r.farm_verdict === 'SKIP'));
+// Gap C invariant: the board carries real FARM rows (fixed $10,000 ticket,
+// 7% drop share, per-chain gas).
+const farmCounts = rows.reduce((acc, r) => { acc[r.farm_verdict] = (acc[r.farm_verdict] || 0) + 1; return acc; }, {});
+check('board has at least 1 FARM row', (farmCounts.FARM || 0) >= 1, JSON.stringify(farmCounts));
+check('farm capital is the fixed $10,000 ticket', radar.model.farm_capital_usd === 10000, `$${radar.model.farm_capital_usd}`);
+check('farm drop share is 7%', radar.model.farm_airdrop_pct === 0.07, `${radar.model.farm_airdrop_pct}`);
+// Gap D invariant: the held-out evidence table is present on the board.
+check(
+  'held-out evidence present (value + odds + control)',
+  Array.isArray(radar.held_out_evidence?.value) && radar.held_out_evidence.value.length >= 3 &&
+    Array.isArray(radar.held_out_evidence?.odds) && radar.held_out_evidence.odds.length >= 3 &&
+    typeof radar.held_out_evidence?.control?.brier === 'number',
+  `value ${radar.held_out_evidence?.value?.length} odds ${radar.held_out_evidence?.odds?.length}`,
+);
+// Gap E invariant: coverage groups sum to all 758 protocols.
+const cov = radar.coverage;
+const covSum =
+  cov.ranked + cov.tokened +
+  cov.out_by_house_rules.reduce((a, g) => a + g.count, 0) +
+  cov.set_aside_other.reduce((a, g) => a + g.count, 0);
+check('coverage groups sum to 758', cov.total === 758 && covSum === 758, `total ${cov.total} sum ${covSum}`);
+check('coverage ranked + tokened + aside = 758', cov.ranked + cov.tokened + radar.aside.length === 758, `${cov.ranked} + ${cov.tokened} + ${radar.aside.length}`);
+// Fix 2 invariant: recompute each row's farm verdict from the snapshot
+// protocol, the row's own implied value and age, and compare every field.
+const verdictBad = [];
+for (const r of rows) {
+  const p = snap.protocols.find((q) => q.slug === r.slug);
+  if (!p) { verdictBad.push(`${r.slug}: no snapshot protocol`); continue; }
+  const v = farmVerdict(p, r.implied_value_usd, r.age_days);
+  if (v.verdict !== r.farm_verdict || v.expectedAirdropUsd !== r.farm_expected_airdrop_usd || v.gasUsd !== r.farm_gas_usd || v.oppCostUsd !== r.farm_opp_cost_usd || v.netRoiUsd !== r.farm_net_roi_usd) {
+    verdictBad.push(`${r.slug}: recomputed ${v.verdict} net $${v.netRoiUsd} (exp $${v.expectedAirdropUsd}, gas $${v.gasUsd}, opp $${v.oppCostUsd}) vs row ${r.farm_verdict} net $${r.farm_net_roi_usd} (exp $${r.farm_expected_airdrop_usd}, gas $${r.farm_gas_usd}, opp $${r.farm_opp_cost_usd})`);
+  }
+}
+check('farm verdict fields match recomputation on all rows', verdictBad.length === 0, verdictBad.slice(0, 3).join(' | '));
+const verdictCounts = rows.reduce((acc, r) => { acc[r.farm_verdict] = (acc[r.farm_verdict] || 0) + 1; return acc; }, {});
+check('farm verdicts counted', true, JSON.stringify(verdictCounts));
 check('no network address in data.js', !/https?:\/\//.test(dataText));
 
 // dashboard source
