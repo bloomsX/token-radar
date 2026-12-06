@@ -46,23 +46,28 @@
   var catFx = M.beta.slice(2).map(function (b, i) { return (M.cats[i] || 'OTHER') + ' ' + (b >= 0 ? '+' : '−') + Math.abs(b).toFixed(2); }).join(', ');
   var cov = D.coverage;
   var covHouse = cov.out_by_house_rules.map(function (g) { return g.reason + ' ' + g.count; }).join(', ');
+  var oddsInformative = !M.odds_uninformative;
+  var oddsTitle = oddsInformative ? 'Odds model — informative' : 'Odds model — uninformative (not used in ranking)';
+  var oddsVerdict = oddsInformative
+    ? 'The odds beat the base rate on BOTH held-out tests, so the board ranks by <b>fitted value × odds</b>.'
+    : 'The odds do NOT beat the base rate on both held-out tests, so the board ranks by <b>fitted value alone</b> (odds shown as 1.000) rather than by noisy odds.';
   $('strip').innerHTML =
     '<div class="chip"><h3>Coverage</h3><p>Watchlist <b>' + D.watchlist_size + '/' + D.watchlist_size + '</b> covered · <b>' + D.rows.length +
-    '</b> ranked rows · <b>' + D.live_size + '</b> live set aside at market value · <b>' + D.aside_size +
+    '</b> ranked rows · <b>' + D.live_size + '</b> live set aside (' + (D.live_size - (M.n_fit_excluded || 0)) + ' at market value; ' + esc(fitEx) + ' unpriced) · <b>' + D.aside_size +
     '</b> set aside with reason — <b>' + (D.rows.length + D.live_size + D.aside_size) + '</b> protocols in all. ' +
     'Out by house rules: ' + esc(covHouse) + '. Tokened with no usable cap: <b>' + cov.tokened_no_usable_cap + '</b> (' + esc(fitEx) + ').</p></div>' +
     '<div class="chip"><h3>Value model</h3><p>ln(mcap) = <b>' + M.beta[0] + ' + ' + M.beta[1] + '·ln(TVL) + category ridge (λ=4)</b>, fit on ' + M.n_fit +
     ' of ' + D.live_size + ' tokened protocols, R² <b>' + M.r2.toFixed(3) + '</b>, RMSE(log) <b>' + M.rmse.toFixed(2) + '</b> · Held-out: ' + ho +
-    ' · Walk-forward miss ×<b>' + M.walk_forward.miss.toFixed(2) + '</b> (R² ' + M.walk_forward.r2.toFixed(2) + ') · Fitted values are <b>medians</b> (Duan’s smearing factor ' + M.smearing.toFixed(2) + ' would lift them to the mean) · Excluded from the fit: ' + esc(fitEx) +
-    ' — it records a non-positive market cap, so it cannot enter a log(mcap) fit; it is shown at market value in the Live lane. ' +
+    ' · Walk-forward miss ×<b>' + M.walk_forward.miss.toFixed(2) + '</b> (R² ' + M.walk_forward.r2.toFixed(2) + ') · Fitted values are <b>means</b> (median × Duan’s smearing factor winsorized at the 95th percentile: ' + M.smearing_applied.toFixed(2) + '; raw factor ' + M.smearing.toFixed(2) + ' disclosed, not applied — outlier-driven and unstable across split halves) · Excluded from the fit: ' + esc(fitEx) +
+    ' — it records a non-positive market cap, so it cannot enter a log(mcap) fit; it is shown as unpriced (N/A) in the Live lane. ' +
     'Category effects (ridge λ=4): ' + esc(catFx) + '.</p></div>' +
-    '<div class="chip"><h3>Odds model — informative</h3><p>A ridge logistic P(token) on ln(1+ageYears), ln(TVL), 7-day growth, fit on <b>' + M.odds_n_peers + ' dated peers</b> (listed_at present) — Brier <b>' + M.odds_brier.toFixed(3) +
+    '<div class="chip"><h3>' + oddsTitle + '</h3><p>A ridge logistic P(token) on ln(1+ageYears), ln(TVL), 7-day growth, fit on <b>' + M.odds_n_peers + ' dated, launch-eligible peers</b> (ranked ∪ live with listed_at present) — Brier <b>' + M.odds_brier.toFixed(3) +
     '</b> vs base-rate ' + M.odds_base_brier.toFixed(3) + ' · Held-out Brier: ' + oh + ' · Walk-forward Brier ' + M.odds_walk_forward.brier.toFixed(3) + ' vs base ' + M.odds_walk_forward.base_brier.toFixed(3) +
-    ' · Shuffled-growth control Brier ' + M.odds_control.brier.toFixed(3) + ' (does not beat the real model) · Pre-token median odds ' + M.pre_token_median_odds.toFixed(3) + '. ' +
-    'The odds beat the base rate on BOTH held-out tests, so the board ranks by <b>fitted value × odds</b>. Fitting on all protocols diluted the signal; the category token share was tested and rejected (it fails held-out CV).</p></div>' +
+    ' · Shuffled-growth control Brier ' + M.odds_control.brier.toFixed(3) + ' (does not systematically beat the real model) · Ranked median odds ' + M.pre_token_median_odds.toFixed(3) + '. ' +
+    oddsVerdict + ' Fitting on all dated protocols diluted the signal with never-launch and set-aside rows; the category token share was tested and rejected (it fails held-out CV).</p></div>' +
     '<div class="chip"><h3>Snapshot</h3><p>' + esc(D.as_of) + ' · ' + esc(D.source_display) +
     ' · <b>Values are this entry&#39;s own claims, not make.fun&#39;s.</b> Pre-token means a protocol records no market cap, no CoinGecko id and no symbol; anything else is set aside in its own lane, with the reason shown per row.</p></div>' +
-    '<p class="ok">Self-check: board sorted by fitted value × odds · ranks 1–' + D.rows.length + ' unique · ' +
+    '<p class="ok">Self-check: board sorted by ' + (oddsInformative ? 'fitted value × odds' : 'fitted value alone (odds uninformative)') + ' · ranks 1–' + D.rows.length + ' unique · ' +
     '6 farm steps per row · implied values strictly decreasing · every row carries a FARM / WATCH / SKIP verdict · ' +
     (D.rows.filter(function (r) { return r.farm_verdict === 'FARM'; }).length) + ' FARM rows.</p>';
   // ---- out-of-sample evidence (gap D): every candidate term, kept or
@@ -78,11 +83,11 @@
     '<h2>Out-of-sample evidence — every term tested held-out twice, kept only if it improves both</h2>' +
     '<h3>Value model (ln mcap): growth and age belong to odds, not value</h3>' +
     '<table class="ev"><thead><tr><th>Term</th><th>Verdict</th><th>CV R²</th><th>Walk-forward miss</th><th>Why</th></tr></thead><tbody>' + valueRows + '</tbody></table>' +
-    '<h3>Odds model (P token): fit on dated peers only</h3>' +
+    '<h3>Odds model (P token): fit on dated, launch-eligible peers only</h3>' +
     '<table class="ev"><thead><tr><th>Term</th><th>Verdict</th><th>CV Brier</th><th>CV base</th><th>Walk-forward Brier</th><th>Walk-forward base</th><th>Why</th></tr></thead><tbody>' + oddsRows + '</tbody></table>' +
     '<p class="ev-note">Control: <b>' + esc(ev.control.name) + '</b> — Brier ' + ev.control.brier.toFixed(3) + ' vs base ' + ev.control.base_brier.toFixed(3) + '. ' + esc(ev.control.note) + '</p>';
-  $('foot').textContent = 'How to read it: fitted value is the median market cap a protocol of this size and category would have if it looked like its tokened peers; ' +
-    'token odds are the ridge-logistic P(token) from dated peers (age + size + growth), and implied value = fitted value × odds — the board ranks by implied value. Only strict pre-token protocols are ranked — no market cap, ' +
+  $('foot').textContent = 'How to read it: fitted value is the mean market cap a protocol of this size and category would have if it looked like its tokened peers (the log-space median × the winsorized Duan smearing factor ' + M.smearing_applied.toFixed(2) + '); ' +
+    'token odds are the ridge-logistic P(token) from dated, launch-eligible peers (age + size + growth), and implied value = fitted value × odds — the board ranks by implied value' + (M.odds_uninformative ? ' — except the odds were uninformative on held-out tests, so this board ranks by fitted value alone with odds shown as 1.000' : '') + '. Only strict pre-token protocols are ranked — no market cap, ' +
     'no CoinGecko id, no symbol — and never-launch categories (CEX, bridges, liquid staking and restaking) are set aside with the reason shown, so the board top ' +
     'is launch candidates, not exchanges. Growth is winsorized to −60…+120% before fitting ' +
     'or scoring (the 128 fit protocols span −40…+27%, so the fit itself is unchanged); unlisted age is imputed at 365 days. Farm verdict: FARM when the net expected ROI is positive, WATCH when the loss is no larger than the gas, SKIP otherwise. ' +
@@ -156,12 +161,13 @@
   }
 
   function liveHtml(l, i) {
-    var ratio = l.tvl_usd > 0 ? (l.mcap_usd / l.tvl_usd).toFixed(2) + '×' : '—';
+    var ratio = l.mcap_usd > 0 && l.tvl_usd > 0 ? (l.mcap_usd / l.tvl_usd).toFixed(2) + '×' : '—';
+    var mcap = l.mcap_usd > 0 ? fmt$(l.mcap_usd) : 'unpriced';
     return '<tr data-slug="' + esc(l.slug) + '"><td class="num">' + (i + 1) + '</td>' +
       '<td class="name">' + esc(l.name) + '<small>' + esc(l.slug) + ' · already trading</small></td>' +
       '<td>' + esc(l.category || '—') + '</td><td>' + chainsOf(l) + '</td>' +
       '<td class="num">' + fmt$(l.tvl_usd) + '</td><td class="num">' + fmtPct(l.change_7d) + '</td>' +
-      '<td class="num">—</td><td class="num imp">' + fmt$(l.mcap_usd) + '</td>' +
+      '<td class="num">—</td><td class="num imp">' + mcap + '</td>' +
       '<td class="num">' + ratio + '</td><td></td><td></td><td></td><td></td><td></td></tr>';
   }
 
@@ -178,7 +184,7 @@
     if (state.lane === 'live') {
       $('headrow').innerHTML = LIVE_HEAD;
       $('rows').innerHTML = live.map(liveHtml).join('');
-      $('count').textContent = live.length + ' live protocols set aside at market value — never ranked';
+      $('count').textContent = live.length + ' live protocols set aside — never ranked (autofinance unpriced, the rest at market value)';
       return;
     }
     if (state.lane === 'aside') {
@@ -205,7 +211,10 @@
     var catIdx = (M.cats || []).indexOf(r.category);
     if (catIdx < 0) catIdx = (M.cats || []).length - 1;
     var catEffect = catIdx >= 0 ? M.beta[2 + catIdx] : 0;
-    var line = function (x) { return M.beta[0] + M.beta[1] * x + catEffect; };
+    // The plotted line is the MEAN line: the log-space (median) fit
+    // shifted up by ln(winsorized smearing), matching the board's
+    // mean fitted values, so the amber dot sits on the line.
+    var line = function (x) { return M.beta[0] + M.beta[1] * x + catEffect + Math.log(M.smearing_applied || 1); };
     var dots = D.peers.map(function (p) {
       return '<circle cx="' + X(p.x).toFixed(1) + '" cy="' + Y(p.y).toFixed(1) + '" r="2.4" fill="#7a8b9c" opacity="0.7"/>';
     }).join('');
@@ -258,8 +267,8 @@
       '<p>TVL ' + fmtFull(r.tvl_usd) + ' · 7-day growth ' + (r.change_7d == null ? 'unreported' : r.change_7d.toFixed(2) + '%') +
       ' · listed ' + (r.age_days == null ? 'date unrecorded (age imputed 365d in the model)' : r.age_days + ' days ago') + '.</p>' +
       '<div class="dgrid">' +
-      '<div class="dcell"><div class="k">Fitted value</div><div class="v">' + fmtFull(r.fitted_value_usd) + ' <small>median</small></div></div>' +
-      '<div class="dcell"><div class="k">Token odds</div><div class="v">' + r.odds_token.toFixed(3) + ' <small>ridge logistic, dated peers</small></div></div>' +
+      '<div class="dcell"><div class="k">Fitted value</div><div class="v">' + fmtFull(r.fitted_value_usd) + ' <small>mean</small></div></div>' +
+      '<div class="dcell"><div class="k">Token odds</div><div class="v">' + r.odds_token.toFixed(3) + ' <small>ridge logistic, dated launch-eligible peers</small></div></div>' +
       '<div class="dcell"><div class="k">Implied value</div><div class="v">' + fmtFull(r.implied_value_usd) + '</div></div>' +
       '<div class="dcell"><div class="k">Farm verdict</div><div class="v"><span class="verdict ' + (r.farm_verdict || '').toLowerCase() + '">' + (r.farm_verdict || '—') + '</span> <small>net ROI ' + (r.farm_net_roi_usd >= 0 ? '+' : '−') + '$' + Math.abs(r.farm_net_roi_usd).toFixed(0) + '</small></div></div>' +
       '<div class="dcell"><div class="k">Rank range (p10–p90)</div><div class="v">' + fmtRange(r) + ' <small>of ' + rows.length + '</small></div></div>' +
@@ -270,8 +279,8 @@
       '<div class="formula">ln(mcap) = <b>' + M.beta[0] + '</b> ' + sgn(M.beta[1], 4) + ' × ln(TVL) ' + sgn(catEffect, 4) + ' × category ' + esc(catName) + ' (ridge λ=4) &nbsp;<small style="color:var(--mut)">growth% and age are NOT value terms — they were tested and rejected (they belong to the odds model)</small><br>' +
       '&nbsp;&nbsp;= ' + M.beta[0] + ' + (' + M.beta[1] + ' × ' + lnT.toFixed(2) + ') + (' + catEffect.toFixed(4) + ')' +
       ' = ' + sumLine([M.beta[0], M.beta[1] * lnT, catEffect]) +
-      ' = <b>' + pred.toFixed(2) + '</b> → fitted value <b>' + fmtFull(r.fitted_value_usd) + '</b> (median; Duan’s smearing factor ' + M.smearing.toFixed(2) + ' would lift it to the mean)<br>' +
-      'Token odds: <b>' + r.odds_token.toFixed(3) + '.</b> A ridge logistic P(token) on ln(1+ageYears), ln(TVL), 7-day growth, fit on ' + M.odds_n_peers + ' dated peers ' +
+      ' = <b>' + pred.toFixed(2) + '</b> → fitted value <b>' + fmtFull(r.fitted_value_usd) + '</b> (mean = median exp(' + pred.toFixed(2) + ') × winsorized Duan smearing ' + M.smearing_applied.toFixed(2) + '; raw factor ' + M.smearing.toFixed(2) + ' disclosed, not applied)<br>' +
+      'Token odds: <b>' + r.odds_token.toFixed(3) + '.</b> A ridge logistic P(token) on ln(1+ageYears), ln(TVL), 7-day growth, fit on ' + M.odds_n_peers + ' dated, launch-eligible peers ' +
       '(Brier ' + M.odds_brier.toFixed(3) + ' vs base-rate ' + M.odds_base_brier.toFixed(3) + '; held-out ' +
       M.odds_held_out.map(function (h) { return 'seed ' + h.seed + ' ' + h.brier.toFixed(3) + ' vs base ' + h.base_brier.toFixed(3); }).join(', ') +
       '; walk-forward ' + M.odds_walk_forward.brier.toFixed(3) + ' vs base ' + M.odds_walk_forward.base_brier.toFixed(3) +
@@ -285,7 +294,7 @@
       '<h3>Farm plan — ' + fmtFull(r.total_cost_usd) + ' out of pocket, ' + r.total_hours + ' hours active</h3><ol>' + steps + '</ol>' +
       '<p>Costs are estimates from this protocol&#39;s own record: capital a fixed $10,000, gas per-chain ($3 L2, $8 Ethereum, $5 other). The rank range ' + fmtRange(r) + ' is the p10–p90 rank over 200 bootstrap refits of the value model.</p>' +
       '<h3>Size curve — tokened peers (ln TVL vs ln market cap)</h3>' + scatter(r) +
-      '<p>Grey dots are the ' + M.n_fit + ' tokened protocols the value model is fit on. The amber line is the fitted line at this protocol&#39;s category; the amber dot is this protocol at its fitted value. Value-model R² ' + M.r2.toFixed(3) + ', RMSE(log) ' + M.rmse.toFixed(2) + '; held-out R² ' +
+      '<p>Grey dots are the ' + M.n_fit + ' tokened protocols the value model is fit on. The amber line is the fitted MEAN line at this protocol&#39;s category (log-space fit shifted up by ln winsorized smearing); the amber dot is this protocol at its fitted mean value. Value-model R² ' + M.r2.toFixed(3) + ', RMSE(log) ' + M.rmse.toFixed(2) + '; held-out R² ' +
       M.held_out.map(function (h) { return h.r2.toFixed(2); }).join(' / ') + '; walk-forward miss ×' + M.walk_forward.miss.toFixed(2) + '.</p>';
     box.hidden = false;
     $('dx').onclick = function () {
