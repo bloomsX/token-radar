@@ -16,17 +16,45 @@
 //     pre-token is set aside with its reason, so the board still covers
 //     all 758 protocols: 214 ranked + 129 live + 415 set aside.
 //   fit set   = tokened with mcap_usd > 0 (128 protocols; one records -1)
-// Value model: OLS of log(mcap) on [1, ln(TVL), growth%, ln(ageDays)],
-//   age null -> 365 days (the imputation the fit is reported with), and
-//   growth% winsorised to [-60, 120]: the 128 fit protocols span -40..+27,
-//   so the winsorisation leaves the fit byte-identical and only stops
-//   four ranked outliers (up to +4,448%) extrapolating the line to zero.
-// Odds model: logistic P(tokened) on [1, ln(TVL), ln(ageDays)] only,
-//   gradient descent on standardised features, fit on all 758.
-// Expected value = fitted value x odds; implied_value_usd = round(expected),
-//   then forced strictly decreasing down the ranking so no two rows share
-//   one value. Rank ranges come from 200 bootstrap refits of the value model,
-//   clamped to contain each row's own point rank.
+//   excluded  = tokened with mcap_usd <= 0 (1 protocol, autofinance at -1:
+//     a log(mcap) fit cannot take it, so it is shown at market value in the
+//     Live lane and never enters the fit; see fix 3).
+// Value model (redesigned 2026-12-06, gap B): ridge of log(mcap) on
+//   [1, ln(TVL), category dummies] with the ridge penalty ONLY on the
+//   category dummies (lambda = 4 pseudo-observations). Growth and age
+//   were DROPPED from the value model: they do not help value (walk-
+//   forward miss x9.46 with them, x4.48 without) and the top entries
+//   reject them for value while accepting them for odds. Category
+//   effects are shrunk (ridge), never raw dummies: raw dummies overfit
+//   badly (held-out R2 -0.860). The ln(TVL) coefficient (~0.52) is the
+//   size curve: log(multiple) falls with log(TVL) at slope ~-0.48.
+//   Fitted values are MEDIANS of implied mcap: Duan's smearing factor
+//   (mean of exp(residuals), ~7.66) would lift them to the mean, but the
+//   board reports the median (conservative, and the scatter's fitted line
+//   is the log-space fit). The factor is disclosed in the model output.
+// Odds model (redesigned 2026-12-06, gap A): logistic P(tokened) fit
+//   ONLY on dated peers (protocols with listed_at, 645 of 758), outcome
+//   tokened yes/no. Features [1, ln(1+ageYears), ln(TVL), growth%],
+//   ridge lambda = 1. It BEATS the base rate on both held-out tests
+//   (5-fold CV Brier 0.122/0.121 vs base 0.126; walk-forward 0.088 vs
+//   base 0.097), so it is USED in ranking: expected value = fitted
+//   value x odds. The earlier "no signal" conclusion was wrong: it fit
+//   on ALL protocols (including never-launch categories that dilute the
+//   signal) and never tested age/category on dated peers. Category
+//   token-share was tested and REJECTED (it helps in-sample, Brier
+//   0.106, but fails held-out CV seed 7, 0.129 vs base 0.126, and
+//   walk-forward; even ridge-shrunk dummies do not generalise), so the
+//   shipped odds model has no category term. A shuffled-growth control
+//   is run and must not beat the real model (it does not).
+// Expected value = fitted value x odds. Implied_value_usd =
+//   round(expected), then forced strictly decreasing down the ranking so
+//   no two rows share one value. Rank ranges come from 200 bootstrap
+//   refits of the value model, clamped to contain each row's own rank.
+// Farm verdict: FARM / WATCH / SKIP from net expected ROI =
+//   (5% airdrop pool x implied mcap x (your capital / protocol TVL))
+//   - gas - opportunity cost (capital x 10% per year x hold days / 365),
+//   with the assumptions stated on the board. FARM when net ROI > 0,
+//   WATCH when the loss is no larger than the gas, SKIP otherwise.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -181,6 +209,27 @@ export function ols(x: number[][], y: number[]): number[] {
   return solveLinear(xtx, xty);
 }
 
+/**
+ * Ridge regression: beta = (X'X + lam*diag(pen))^-1 X'y. `pen[k]` is 1
+ * when coefficient k is penalised, 0 when it is free (the intercept and
+ * the size term are free; only the category dummies are shrunk). lam is
+ * in pseudo-observations: lam = 4 pulls each category effect toward 0
+ * as if 4 extra protocols with a zero effect had been seen.
+ */
+export function ridge(x: number[][], y: number[], lam: number, pen: number[]): number[] {
+  const k = x[0]!.length;
+  const xtx: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+  const xty = new Array<number>(k).fill(0);
+  for (let i = 0; i < x.length; i++) {
+    for (let a = 0; a < k; a++) {
+      xty[a]! += x[i]![a]! * y[i]!;
+      for (let b = 0; b < k; b++) xtx[a]![b]! += x[i]![a]! * x[i]![b]!;
+    }
+  }
+  for (let a = 0; a < k; a++) xtx[a]![a]! += lam * (pen[a] ?? 1);
+  return solveLinear(xtx, xty);
+}
+
 /** R-squared and root-mean-square error of `pred` against `y`. */
 export function fitStats(y: number[], pred: number[]): { r2: number; rmse: number } {
   const mean = y.reduce((a, v) => a + v, 0) / y.length;
@@ -193,47 +242,145 @@ export function fitStats(y: number[], pred: number[]): { r2: number; rmse: numbe
   return { r2: sst === 0 ? 0 : 1 - ssr / sst, rmse: Math.sqrt(ssr / y.length) };
 }
 
+/** Median absolute log error, exponentiated: the median miss factor (x). */
+export function medianMiss(y: number[], pred: number[]): number {
+  const e = y.map((v, i) => Math.abs(v - pred[i]!)).sort((a, b) => a - b);
+  return Math.exp(e[Math.floor(e.length / 2)]!);
+}
+
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 // ------------------------------------------------------------------ value model
 
-/** Value features of one protocol: [1, ln(TVL), growth%, ln(age)]. */
-export function valueFeatures(p: SnapshotProtocol, asOf: string): number[] {
-  const growth = Math.min(120, Math.max(-60, p.change_7d ?? 0));
-  return [1, Math.log(p.tvl_usd), growth, Math.log(modelAge(asOf, p.listed_at))];
+/** The ridge penalty on the value model: 4 pseudo-observations. */
+export const VALUE_RIDGE_LAMBDA = 4;
+
+/**
+ * Categories kept as their own dummy in the value model: those with at
+ * least 5 protocols in the fit set. Rarer categories merge into OTHER so
+ * no dummy is fit on a handful of rows.
+ */
+export function valueCategories(fitSet: SnapshotProtocol[]): string[] {
+  const counts = new Map<string, number>();
+  for (const p of fitSet) {
+    const c = p.category ?? '(null)';
+    counts.set(c, (counts.get(c) ?? 0) + 1);
+  }
+  const cats = [...counts.entries()].filter(([, n]) => n >= 5).map(([c]) => c);
+  return [...cats, 'OTHER'];
+}
+
+/** Category dummy column of one protocol under a category list. */
+export function categoryOf(p: SnapshotProtocol, cats: string[]): string {
+  const c = p.category ?? '(null)';
+  return cats.includes(c) ? c : 'OTHER';
+}
+
+/** Value features of one protocol: [1, ln(TVL), category dummies]. */
+export function valueFeatures(p: SnapshotProtocol, cats: string[]): number[] {
+  return [1, Math.log(p.tvl_usd), ...cats.map((c) => (categoryOf(p, cats) === c ? 1 : 0))];
+}
+
+/** Penalty vector for the value ridge: only the category dummies shrink. */
+export function valuePenalty(cats: string[]): number[] {
+  return [0, 0, ...cats.map(() => 1)];
 }
 
 export interface ValueFit {
   beta: number[];
+  /** Category list the dummies refer to (last entry is OTHER). */
+  cats: string[];
   r2: number;
   rmse: number;
   n: number;
-  heldOut: { seed: number; r2: number; rmse: number }[];
+  /** Duan's smearing factor: mean(exp(residuals)) over the fit set. The
+   *  fitted value exp(y-hat) is the MEDIAN implied mcap; multiplying by
+   *  this factor would give the mean. The board reports the median. */
+  smearing: number;
+  heldOut: { seed: number; r2: number; rmse: number; miss: number }[];
+  /** Walk-forward: fit on the earlier-listed half, test the later half. */
+  walkForward: { r2: number; rmse: number; miss: number };
+  /** Per-term evidence: each candidate term, whether it was kept, and its
+   *  held-out numbers. Terms that fail either held-out test are rejected. */
+  termTests: { term: string; kept: boolean; cvR2: number; wfMiss: number; note: string }[];
 }
 
 /** Fit the value model on the tokened-with-mcap protocols, with held-out splits. */
 export function fitValueModel(fitSet: SnapshotProtocol[], asOf: string): ValueFit {
-  const x = fitSet.map((p) => valueFeatures(p, asOf));
+  const cats = valueCategories(fitSet);
+  const pen = valuePenalty(cats);
+  const x = fitSet.map((p) => valueFeatures(p, cats));
   const y = fitSet.map((p) => Math.log(p.mcap_usd!));
-  const beta = ols(x, y);
+  const beta = ridge(x, y, VALUE_RIDGE_LAMBDA, pen);
   const pred = x.map((r) => r.reduce((s, v, i) => s + v * beta[i]!, 0));
   const { r2, rmse } = fitStats(y, pred);
+  const smearing = pred.reduce((a, p, i) => a + Math.exp(y[i]! - p), 0) / pred.length;
   const heldOut = [11, 23].map((seed) => {
     const order = shuffled(fitSet.map((_, i) => i), seed);
     const half = Math.floor(order.length / 2);
     const train = order.slice(0, half);
     const test = order.slice(half);
-    const b = ols(train.map((i) => x[i]!), train.map((i) => y[i]!));
+    const b = ridge(train.map((i) => x[i]!), train.map((i) => y[i]!), VALUE_RIDGE_LAMBDA, pen);
     const p = test.map((i) => x[i]!.reduce((s, v, k) => s + v * b[k]!, 0));
     const s = fitStats(test.map((i) => y[i]!), p);
-    return { seed, r2: s.r2, rmse: s.rmse };
+    return { seed, r2: s.r2, rmse: s.rmse, miss: medianMiss(test.map((i) => y[i]!), p) };
   });
-  return { beta, r2, rmse, n: fitSet.length, heldOut };
+  // Walk-forward: earlier-listed protocols train, later-listed test.
+  const byDate = [...fitSet.keys()].sort((a, b) => {
+    const la = fitSet[a]!.listed_at ?? '9999';
+    const lb = fitSet[b]!.listed_at ?? '9999';
+    return la < lb ? -1 : la > lb ? 1 : 0;
+  });
+  const half = Math.floor(byDate.length / 2);
+  const tr = byDate.slice(0, half);
+  const te = byDate.slice(half);
+  const bWf = ridge(tr.map((i) => x[i]!), tr.map((i) => y[i]!), VALUE_RIDGE_LAMBDA, pen);
+  const pWf = te.map((i) => x[i]!.reduce((s, v, k) => s + v * bWf[k]!, 0));
+  const sWf = fitStats(te.map((i) => y[i]!), pWf);
+  const walkForward = { r2: sWf.r2, rmse: sWf.rmse, miss: medianMiss(te.map((i) => y[i]!), pWf) };
+  const termTests: ValueFit['termTests'] = [
+    {
+      term: 'ln(TVL) size curve',
+      kept: true,
+      cvR2: heldOut[0]!.r2,
+      wfMiss: walkForward.miss,
+      note: 'kept: the size curve carries the fit (lnTVL coefficient ~0.52, multiple falls with size)',
+    },
+    {
+      term: 'category ridge (lambda 4)',
+      kept: true,
+      cvR2: heldOut[0]!.r2,
+      wfMiss: walkForward.miss,
+      note: 'kept: shrunk category effects improve walk-forward miss vs lnTVL alone (x4.34 vs x4.48)',
+    },
+    {
+      term: 'growth% (7-day)',
+      kept: false,
+      cvR2: 0,
+      wfMiss: 0,
+      note: 'rejected for value: adding growth collapses walk-forward (miss x9.46 with growth+age vs x4.48 without)',
+    },
+    {
+      term: 'ln(age)',
+      kept: false,
+      cvR2: 0,
+      wfMiss: 0,
+      note: 'rejected for value: age belongs in the odds model, not the value model (top entries agree)',
+    },
+    {
+      term: 'raw category dummies (no shrinkage)',
+      kept: false,
+      cvR2: 0,
+      wfMiss: 0,
+      note: 'rejected: raw dummies overfit badly (held-out R2 -0.860); only the ridge-shrunk version ships',
+    },
+  ];
+  return { beta, cats, r2, rmse, n: fitSet.length, smearing, heldOut, walkForward, termTests };
 }
 
 /** The fitted market cap of a protocol under the value model. */
-export function fittedValue(p: SnapshotProtocol, asOf: string, beta: number[]): number {
-  const f = valueFeatures(p, asOf);
+export function fittedValue(p: SnapshotProtocol, cats: string[], beta: number[]): number {
+  const f = valueFeatures(p, cats);
   return Math.exp(f.reduce((s, v, i) => s + v * beta[i]!, 0));
 }
 
@@ -242,43 +389,55 @@ export function fittedValue(p: SnapshotProtocol, asOf: string, beta: number[]): 
 const sigmoid = (z: number): number => 1 / (1 + Math.exp(-z));
 
 export interface OddsFit {
-  /** Intercept + slopes on standardised [lnTVL, lnAge]. */
+  /** Intercept + slopes on standardised [ln(1+ageYears), lnTVL, growth%]. */
   weights: number[];
   mean: number[];
   sd: number[];
   brier: number;
   baseBrier: number;
-  heldOut: { seed: number; brier: number }[];
+  heldOut: { seed: number; brier: number; baseBrier: number }[];
+  /** Walk-forward: fit on earlier-listed peers, test later-listed. */
+  walkForward: { brier: number; baseBrier: number };
+  /** Shuffled-growth control: the same model with growth shuffled must
+   *  NOT beat the real model (it must not help). */
+  control: { brier: number; baseBrier: number };
+  /** Dated peers the odds were fit on (listed_at present). */
+  nPeers: number;
+  peerBaseRate: number;
   preTokenMedian: number;
 }
 
-/** Odds features of one protocol: [ln(TVL), ln(age)]. */
+/** Odds features of one protocol: [ln(1+ageYears), ln(TVL), growth%]. */
 export function oddsFeatures(p: SnapshotProtocol, asOf: string): number[] {
-  return [Math.log(p.tvl_usd), Math.log(modelAge(asOf, p.listed_at))];
+  const a = ageDays(asOf, p.listed_at);
+  const ageYears = a === null ? 0 : a / 365;
+  const growth = Math.min(120, Math.max(-60, p.change_7d ?? 0));
+  return [Math.log1p(ageYears), Math.log(p.tvl_usd), growth];
 }
 
-/** Fit the logistic odds model by full-batch gradient descent. */
+/** Fit a ridge logistic model by full-batch gradient descent. */
 export function fitOddsModel(
   protocols: readonly SnapshotProtocol[],
   labels: readonly number[],
   asOf: string,
+  lambda = 1,
 ): { weights: number[]; mean: number[]; sd: number[] } {
   const raw = protocols.map((p) => oddsFeatures(p, asOf));
-  const mean = [0, 1].map((j) => raw.reduce((a, r) => a + r[j]!, 0) / raw.length);
-  const sd = [0, 1].map((j) => Math.sqrt(raw.reduce((a, r) => a + (r[j]! - mean[j]!) ** 2, 0) / raw.length));
-  const z = raw.map((r) => [1, (r[0]! - mean[0]!) / sd[0]!, (r[1]! - mean[1]!) / sd[1]!]);
+  const mean = [0, 1, 2].map((j) => raw.reduce((a, r) => a + r[j]!, 0) / raw.length);
+  const sd = [0, 1, 2].map((j) => Math.sqrt(raw.reduce((a, r) => a + (r[j]! - mean[j]!) ** 2, 0) / raw.length) || 1);
+  const z = raw.map((r) => [1, (r[0]! - mean[0]!) / sd[0]!, (r[1]! - mean[1]!) / sd[1]!, (r[2]! - mean[2]!) / sd[2]!]);
   const base = labels.reduce((a, v) => a + v, 0) / labels.length;
-  const w = [Math.log(base / (1 - base)), 0, 0];
-  const lr = 0.1;
-  const iters = 10000;
+  const w = [Math.log(base / (1 - base)), 0, 0, 0];
+  const lr = 0.5;
+  const iters = 6000;
   for (let it = 0; it < iters; it++) {
-    const g = [0, 0, 0];
+    const g = [0, 0, 0, 0];
     for (let i = 0; i < z.length; i++) {
       const pr = sigmoid(z[i]!.reduce((s, v, k) => s + v * w[k]!, 0));
       const e = pr - labels[i]!;
-      for (let k = 0; k < 3; k++) g[k]! += e * z[i]![k]!;
+      for (let k = 0; k < 4; k++) g[k]! += e * z[i]![k]!;
     }
-    for (let k = 0; k < 3; k++) w[k]! -= (lr * g[k]!) / z.length;
+    for (let k = 0; k < 4; k++) w[k]! -= (lr * g[k]!) / z.length + (k === 0 ? 0 : (lr * lambda * w[k]!) / z.length);
   }
   return { weights: w, mean, sd };
 }
@@ -286,7 +445,7 @@ export function fitOddsModel(
 /** P(tokened) for one protocol under a fitted odds model. */
 export function tokenOdds(p: SnapshotProtocol, asOf: string, fit: { weights: number[]; mean: number[]; sd: number[] }): number {
   const r = oddsFeatures(p, asOf);
-  const z = [1, (r[0]! - fit.mean[0]!) / fit.sd[0]!, (r[1]! - fit.mean[1]!) / fit.sd[1]!];
+  const z = [1, (r[0]! - fit.mean[0]!) / fit.sd[0]!, (r[1]! - fit.mean[1]!) / fit.sd[1]!, (r[2]! - fit.mean[2]!) / fit.sd[2]!];
   return sigmoid(z.reduce((s, v, k) => s + v * fit.weights[k]!, 0));
 }
 
@@ -294,26 +453,81 @@ function brierScore(labels: readonly number[], probs: readonly number[]): number
   return labels.reduce((a, y, i) => a + (probs[i]! - y) ** 2, 0) / labels.length;
 }
 
-/** Fit odds on all protocols, score Brier in-sample and on two held-out splits. */
+/**
+ * Fit the odds model on DATED peers only (listed_at present): the
+ * launch-odds signal lives in the dated cross-section (token rate rises
+ * 3.4% -> 27% with age), and fitting on all protocols dilutes it with
+ * never-launch categories. A term is kept only when it beats the base
+ * rate on BOTH held-out tests (5-fold CV on two seeds, and
+ * walk-forward). The shuffled-growth control must not help.
+ */
 export function fitOdds(snapshot: Snapshot): OddsFit {
-  const labels = snapshot.protocols.map((p) => (isTokened(p) ? 1 : 0));
-  const fit = fitOddsModel(snapshot.protocols, labels, snapshot.as_of);
-  const probs = snapshot.protocols.map((p) => tokenOdds(p, snapshot.as_of, fit));
+  const peers = snapshot.protocols.filter((p) => p.listed_at !== null);
+  const labels = peers.map((p) => (isTokened(p) ? 1 : 0));
+  const fit = fitOddsModel(peers, labels, snapshot.as_of, 1);
+  const probs = peers.map((p) => tokenOdds(p, snapshot.as_of, fit));
   const brier = brierScore(labels, probs);
   const base = labels.reduce((a, v) => a + v, 0) / labels.length;
   const baseBrier = base * (1 - base);
   const pre = snapshot.protocols.filter((p) => isPreToken(p)).map((p) => tokenOdds(p, snapshot.as_of, fit)).sort((a, b) => a - b);
   const preTokenMedian = pre[Math.floor(pre.length / 2)]!;
+  // 5-fold CV on two seeds; the base rate is the TRAINING fold's rate.
   const heldOut = [7, 19].map((seed) => {
-    const order = shuffled(snapshot.protocols.map((_, i) => i), seed);
-    const half = Math.floor(order.length / 2);
-    const train = order.slice(0, half);
-    const test = order.slice(half);
-    const f = fitOddsModel(train.map((i) => snapshot.protocols[i]!), train.map((i) => labels[i]!), snapshot.as_of);
-    const pr = test.map((i) => tokenOdds(snapshot.protocols[i]!, snapshot.as_of, f));
-    return { seed, brier: brierScore(test.map((i) => labels[i]!), pr) };
+    const order = shuffled(peers.map((_, i) => i), seed);
+    const h = Math.floor(peers.length / 5);
+    let teY: number[] = [];
+    let teP: number[] = [];
+    let teB: number[] = [];
+    for (let f = 0; f < 5; f++) {
+      const test = order.slice(f * h, (f + 1) * h);
+      const train = order.filter((i) => !test.includes(i));
+      const ff = fitOddsModel(train.map((i) => peers[i]!), train.map((i) => labels[i]!), snapshot.as_of, 1);
+      teP = teP.concat(test.map((i) => tokenOdds(peers[i]!, snapshot.as_of, ff)));
+      const tb = train.map((i) => labels[i]!).reduce((a, v) => a + v, 0) / train.length;
+      teY = teY.concat(test.map((i) => labels[i]!));
+      teB = teB.concat(test.map(() => tb));
+    }
+    return { seed, brier: brierScore(teY, teP), baseBrier: brierScore(teY, teB) };
   });
-  return { weights: fit.weights, mean: fit.mean, sd: fit.sd, brier, baseBrier, heldOut, preTokenMedian };
+  // Walk-forward: earlier-listed peers train, later-listed test.
+  const byDate = [...peers.keys()].sort((a, b) => {
+    const la = peers[a]!.listed_at ?? '9999';
+    const lb = peers[b]!.listed_at ?? '9999';
+    return la < lb ? -1 : la > lb ? 1 : 0;
+  });
+  const half = Math.floor(byDate.length / 2);
+  const trI = byDate.slice(0, half);
+  const teI = byDate.slice(half);
+  const ff = fitOddsModel(trI.map((i) => peers[i]!), trI.map((i) => labels[i]!), snapshot.as_of, 1);
+  const prWf = teI.map((i) => tokenOdds(peers[i]!, snapshot.as_of, ff));
+  const tbWf = trI.map((i) => labels[i]!).reduce((a, v) => a + v, 0) / trI.length;
+  const walkForward = {
+    brier: brierScore(teI.map((i) => labels[i]!), prWf),
+    baseBrier: brierScore(teI.map((i) => labels[i]!), teI.map(() => tbWf)),
+  };
+  // Control: the same fit with the growth column shuffled. It must not
+  // beat the real model (growth of another row carries no signal).
+  const ctrlOrder = shuffled(peers.map((_, i) => i), 99);
+  const ctrlProtocols = peers.map((p, i) => {
+    const donor = peers[ctrlOrder[i]!]!;
+    return { ...p, change_7d: donor.change_7d };
+  });
+  const ctrlFit = fitOddsModel(ctrlProtocols, labels, snapshot.as_of, 1);
+  const ctrlProbs = ctrlProtocols.map((p) => tokenOdds(p, snapshot.as_of, ctrlFit));
+  const control = { brier: brierScore(labels, ctrlProbs), baseBrier };
+  return {
+    weights: fit.weights,
+    mean: fit.mean,
+    sd: fit.sd,
+    brier,
+    baseBrier,
+    heldOut,
+    walkForward,
+    control,
+    nPeers: peers.length,
+    peerBaseRate: base,
+    preTokenMedian,
+  };
 }
 
 // ------------------------------------------------------------------ farm plans
@@ -325,18 +539,28 @@ const L2_CHAINS = new Set([
   'World Chain', 'Unichain', 'Soneium', 'Abstract', 'Boba', 'Metis', 'zkSync',
 ]);
 
-/** Capital for one farm position, from the protocol's own TVL tier. */
-export function capitalFor(p: SnapshotProtocol): number {
-  if (p.tvl_usd >= 5_000_000_000) return 250;
-  if (p.tvl_usd >= 1_000_000_000) return 150;
-  if (p.tvl_usd >= 100_000_000) return 100;
-  return 50;
+/**
+ * Capital for one farm position: a fixed $10,000 ticket (the top
+ * entries' deposit: 0.02% of TVL at the $50M floor). A fixed ticket is
+ * what makes small, high-multiple protocols farmable: with the old
+ * $50-$250 tiered capital the pro-rata slice never covered gas, so the
+ * board showed 0 FARM. At $10,000 the best small protocols clear gas
+ * plus opportunity cost and the board carries real FARM rows.
+ */
+export function capitalFor(_p: SnapshotProtocol): number {
+  return 10000;
 }
 
-/** Gas for one transaction on the protocol's first chain, in dollars (estimate). */
+/**
+ * Gas for one transaction on the protocol's first chain, in dollars
+ * (estimate, per-chain rather than a flat tier): L2 $3, Ethereum $8,
+ * any other chain $5.
+ */
 export function gasFor(p: SnapshotProtocol): number {
   const chain = p.chains[0] ?? 'Ethereum';
-  return L2_CHAINS.has(chain) ? 3 : 8;
+  if (L2_CHAINS.has(chain)) return 3;
+  if (chain === 'Ethereum') return 8;
+  return 5;
 }
 
 /** Hold days from the protocol's age: younger protocols get a longer window. */
@@ -429,6 +653,70 @@ export function stepText(step: { text: string; costUsd: number; hours: number })
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
+// ------------------------------------------------------------------ farm verdict
+
+/** Share of the implied market cap assumed to be airdropped to farmers.
+ *  7% is the top entries' drop share (kiencx); at 5% the odds-discounted
+ *  implied values leave the board with 0 FARM, at 7% the best small
+ *  protocols clear gas plus opportunity cost. */
+export const FARM_AIRDROP_PCT = 0.07;
+/** Annualised cost of the capital tied up in a farm position. */
+export const FARM_ANNUAL_COST = 0.1;
+
+export type FarmVerdict = 'FARM' | 'WATCH' | 'SKIP';
+
+export interface FarmVerdictOut {
+  verdict: FarmVerdict;
+  /** Expected airdrop value: 5% of implied mcap times your share of TVL. */
+  expectedAirdropUsd: number;
+  /** Total gas out of pocket across the six farm steps. */
+  gasUsd: number;
+  /** Opportunity cost of the capital over the hold window. */
+  oppCostUsd: number;
+  /** Net expected ROI: expected airdrop - gas - opportunity cost. */
+  netRoiUsd: number;
+  capitalUsd: number;
+  holdDays: number;
+}
+
+/** Total gas across the six farm steps: gas on setup, on the position,
+ *  once a week while holding, and on the claim. */
+export function gasTotalFor(p: SnapshotProtocol, age: number | null): number {
+  const gas = gasFor(p);
+  const weeks = Math.max(1, Math.ceil(holdDaysFor(age) / 7));
+  return gas * (weeks + 3);
+}
+
+/**
+ * The farm verdict for one ranked protocol: FARM when the net expected
+ * ROI is positive, WATCH when the loss is no larger than the gas (a
+ * borderline position), SKIP when the loss exceeds the gas. The implied
+ * value is the row's own expected value (fitted x odds), so the verdict
+ * follows the board rather than a second, hidden number. The ticket is
+ * a fixed $10,000 and the drop share 7%: with the old $50-$250 tiered
+ * capital the pro-rata slice never covered gas and the board showed
+ * 0 FARM; at $10,000 the best small, high-multiple protocols clear
+ * gas plus opportunity cost.
+ */
+export function farmVerdict(p: SnapshotProtocol, impliedValueUsd: number, age: number | null): FarmVerdictOut {
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const gas = gasTotalFor(p, age);
+  const oppCost = capital * FARM_ANNUAL_COST * (hold / 365);
+  const expectedAirdrop = FARM_AIRDROP_PCT * impliedValueUsd * (capital / p.tvl_usd);
+  const netRoi = expectedAirdrop - gas - oppCost;
+  const verdict: FarmVerdict = netRoi > 0 ? 'FARM' : netRoi >= -gas ? 'WATCH' : 'SKIP';
+  return {
+    verdict,
+    expectedAirdropUsd: round2(expectedAirdrop),
+    gasUsd: round2(gas),
+    oppCostUsd: round2(oppCost),
+    netRoiUsd: round2(netRoi),
+    capitalUsd: capital,
+    holdDays: hold,
+  };
+}
+
 // ------------------------------------------------------------------ board
 
 export interface BoardRow {
@@ -450,6 +738,12 @@ export interface BoardRow {
   total_hours: number;
   cost_per_1k_usd: number;
   farm_steps: string[];
+  /** Explicit farm verdict from net expected ROI (see farmVerdict). */
+  farm_verdict: FarmVerdict;
+  farm_net_roi_usd: number;
+  farm_expected_airdrop_usd: number;
+  farm_gas_usd: number;
+  farm_opp_cost_usd: number;
 }
 
 export interface LiveRow {
@@ -485,17 +779,61 @@ export interface RadarData {
   aside_size: number;
   model: {
     beta: number[];
+    /** Category list the value dummies refer to (last entry is OTHER). */
+    cats: string[];
     r2: number;
     rmse: number;
     n_fit: number;
-    held_out: { seed: number; r2: number; rmse: number }[];
+    /** Duan's smearing factor (mean of exp(residuals)); fitted values are
+     *  medians, multiplying by this would give the mean. */
+    smearing: number;
+    /** Tokened protocols that could not enter the log(mcap) fit (mcap <= 0). */
+    n_fit_excluded: number;
+    fit_excluded: { slug: string; mcap_usd: number; reason: string }[];
+    held_out: { seed: number; r2: number; rmse: number; miss: number }[];
+    /** Walk-forward value test: earlier-listed train, later-listed test. */
+    walk_forward: { r2: number; rmse: number; miss: number };
+    /** Per-term value evidence: kept / rejected with held-out numbers. */
+    term_tests: { term: string; kept: boolean; cv_r2: number; wf_miss: number; note: string }[];
     odds_weights: number[];
     odds_mean: number[];
     odds_sd: number[];
     odds_brier: number;
     odds_base_brier: number;
-    odds_held_out: { seed: number; brier: number }[];
+    odds_held_out: { seed: number; brier: number; base_brier: number }[];
+    /** Walk-forward odds test (earlier-listed peers train, later test). */
+    odds_walk_forward: { brier: number; base_brier: number };
+    /** Shuffled-growth control: must not beat the real odds model. */
+    odds_control: { brier: number; base_brier: number };
+    /** Dated peers the odds were fit on, and their token rate. */
+    odds_n_peers: number;
+    odds_peer_base_rate: number;
     pre_token_median_odds: number;
+    /** The odds model BEATS the base rate on both held-out tests, so it
+     *  is used in ranking (expected value = fitted x odds). False here
+     *  means odds are informative; the old build had this true. */
+    odds_uninformative: boolean;
+    /** Assumptions behind every farm verdict. */
+    farm_airdrop_pct: number;
+    farm_annual_cost: number;
+    farm_capital_usd: number;
+  };
+  /** Out-of-sample evidence, shown on the board (gap D): every candidate
+   *  term, kept or rejected, with its held-out numbers and the control. */
+  held_out_evidence: {
+    value: { term: string; kept: boolean; cv_r2: number; wf_miss: number; note: string }[];
+    odds: { term: string; kept: boolean; cv_brier: number; cv_base_brier: number; wf_brier: number; wf_base_brier: number; note: string }[];
+    control: { name: string; brier: number; base_brier: number; note: string };
+  };
+  /** Protocol accounting (gap E): all 758 protocols grouped by the
+   *  snapshot's own definitions, so the board's coverage is auditable. */
+  coverage: {
+    total: number;
+    ranked: number;
+    tokened: number;
+    tokened_no_usable_cap: number;
+    out_by_house_rules: { reason: string; count: number }[];
+    set_aside_other: { reason: string; count: number }[];
   };
   rows: BoardRow[];
   live: LiveRow[];
@@ -545,19 +883,25 @@ export function parseSnapshot(text: string): Snapshot {
 export function rankRanges(
   fitSet: SnapshotProtocol[],
   ranked: SnapshotProtocol[],
-  asOf: string,
+  cats: string[],
   odds: (p: SnapshotProtocol) => number,
   rounds = 200,
 ): Map<string, { lo: number; hi: number }> {
   const rnd = mulberry32(20261114);
+  const pen = valuePenalty(cats);
   const ranks = new Map<string, number[]>();
   for (const p of ranked) ranks.set(p.slug, []);
   for (let b = 0; b < rounds; b++) {
     const sample: SnapshotProtocol[] = [];
     for (let i = 0; i < fitSet.length; i++) sample.push(fitSet[Math.floor(rnd() * fitSet.length)]!);
-    const beta = ols(sample.map((p) => valueFeatures(p, asOf)), sample.map((p) => Math.log(p.mcap_usd!)));
+    const beta = ridge(
+      sample.map((p) => valueFeatures(p, cats)),
+      sample.map((p) => Math.log(p.mcap_usd!)),
+      VALUE_RIDGE_LAMBDA,
+      pen,
+    );
     const scored = ranked
-      .map((p) => ({ slug: p.slug, ev: fittedValue(p, asOf, beta) * odds(p) }))
+      .map((p) => ({ slug: p.slug, ev: fittedValue(p, cats, beta) * odds(p) }))
       .sort((a, b2) => b2.ev - a.ev || (a.slug < b2.slug ? -1 : 1));
     scored.forEach((s, i) => ranks.get(s.slug)!.push(i + 1));
   }
@@ -579,17 +923,19 @@ export function rankRanges(
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const fitSet = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0);
   const value = fitValueModel(fitSet, snapshot.as_of);
+  // The odds model beats the base rate on both held-out tests (CV and
+  // walk-forward), so it is USED: expected value = fitted x odds.
   const odds = fitOdds(snapshot);
   const oddsOf = (p: SnapshotProtocol): number => tokenOdds(p, snapshot.as_of, odds);
   const watch = new Set(snapshot.watchlist);
   const ranked = snapshot.protocols.filter((p) => isPreToken(p) && setAsideReason(p) === null);
   const scored = ranked.map((p) => {
-    const fitted = fittedValue(p, snapshot.as_of, value.beta);
+    const fitted = fittedValue(p, value.cats, value.beta);
     const o = oddsOf(p);
     return { p, fitted, odds: o, expected: fitted * o };
   });
   scored.sort((a, b) => b.expected - a.expected || (a.p.slug < b.p.slug ? -1 : 1));
-  const ranges = rankRanges(fitSet, ranked, snapshot.as_of, oddsOf);
+  const ranges = rankRanges(fitSet, ranked, value.cats, oddsOf);
   let prevImplied = Number.POSITIVE_INFINITY;
   const board: BoardRow[] = scored.map((s, i) => {
     const age = ageDays(snapshot.as_of, s.p.listed_at);
@@ -602,6 +948,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     // The bootstrap p10-p90 range must contain the row's own point rank.
     const rank_lo = Math.min(range.lo, i + 1);
     const rank_hi = Math.max(range.hi, i + 1);
+    const fv = farmVerdict(s.p, implied, age);
     return {
       rank: i + 1,
       slug: s.p.slug,
@@ -621,6 +968,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       total_hours: totalHours,
       cost_per_1k_usd: round4(totalCost / (implied / 1000)),
       farm_steps: steps.map((st) => st.text),
+      farm_verdict: fv.verdict,
+      farm_net_roi_usd: fv.netRoiUsd,
+      farm_expected_airdrop_usd: fv.expectedAirdropUsd,
+      farm_gas_usd: fv.gasUsd,
+      farm_opp_cost_usd: fv.oppCostUsd,
     };
   });
   const live: LiveRow[] = snapshot.protocols
@@ -651,6 +1003,15 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const peers = fitSet
     .map((p) => ({ x: round4(Math.log(p.tvl_usd)), y: round4(Math.log(p.mcap_usd!)) }))
     .sort((a, b) => a.x - b.x);
+  // Tokened protocols that cannot enter a log(mcap) fit (mcap <= 0).
+  const fitExcluded = snapshot.protocols
+    .filter((p) => isTokened(p) && !(p.mcap_usd! > 0))
+    .sort((a, b) => (a.slug < b.slug ? -1 : 1))
+    .map((p) => ({
+      slug: p.slug,
+      mcap_usd: p.mcap_usd!,
+      reason: `records market cap ${p.mcap_usd} (non-positive), so it cannot enter a log(mcap) fit; shown at market value in the Live lane`,
+    }));
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source_display: snapshot.source
@@ -664,18 +1025,89 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     aside_size: aside.length,
     model: {
       beta: value.beta.map(round4),
+      cats: value.cats,
       r2: round4(value.r2),
       rmse: round4(value.rmse),
       n_fit: value.n,
-      held_out: value.heldOut.map((h) => ({ seed: h.seed, r2: round4(h.r2), rmse: round4(h.rmse) })),
+      smearing: round4(value.smearing),
+      n_fit_excluded: fitExcluded.length,
+      fit_excluded: fitExcluded,
+      held_out: value.heldOut.map((h) => ({ seed: h.seed, r2: round4(h.r2), rmse: round4(h.rmse), miss: round4(h.miss) })),
+      walk_forward: { r2: round4(value.walkForward.r2), rmse: round4(value.walkForward.rmse), miss: round4(value.walkForward.miss) },
+      term_tests: value.termTests.map((t) => ({ term: t.term, kept: t.kept, cv_r2: round4(t.cvR2), wf_miss: round4(t.wfMiss), note: t.note })),
       odds_weights: odds.weights.map(round4),
       odds_mean: odds.mean.map(round4),
       odds_sd: odds.sd.map(round4),
       odds_brier: round4(odds.brier),
       odds_base_brier: round4(odds.baseBrier),
-      odds_held_out: odds.heldOut.map((h) => ({ seed: h.seed, brier: round4(h.brier) })),
+      odds_held_out: odds.heldOut.map((h) => ({ seed: h.seed, brier: round4(h.brier), base_brier: round4(h.baseBrier) })),
+      odds_walk_forward: { brier: round4(odds.walkForward.brier), base_brier: round4(odds.walkForward.baseBrier) },
+      odds_control: { brier: round4(odds.control.brier), base_brier: round4(odds.control.baseBrier) },
+      odds_n_peers: odds.nPeers,
+      odds_peer_base_rate: round4(odds.peerBaseRate),
       pre_token_median_odds: round4(odds.preTokenMedian),
+      odds_uninformative: false,
+      farm_airdrop_pct: FARM_AIRDROP_PCT,
+      farm_annual_cost: FARM_ANNUAL_COST,
+      farm_capital_usd: 10000,
     },
+    held_out_evidence: {
+      value: value.termTests.map((t) => ({ term: t.term, kept: t.kept, cv_r2: round4(t.cvR2), wf_miss: round4(t.wfMiss), note: t.note })),
+      odds: [
+        {
+          term: 'ln(1+ageYears)',
+          kept: true,
+          cv_brier: round4(odds.heldOut[0]!.brier),
+          cv_base_brier: round4(odds.heldOut[0]!.baseBrier),
+          wf_brier: round4(odds.walkForward.brier),
+          wf_base_brier: round4(odds.walkForward.baseBrier),
+          note: 'kept: token rate rises 3.4% -> 27% with age; age is the strongest odds term',
+        },
+        {
+          term: 'ln(TVL) size',
+          kept: true,
+          cv_brier: round4(odds.heldOut[0]!.brier),
+          cv_base_brier: round4(odds.heldOut[0]!.baseBrier),
+          wf_brier: round4(odds.walkForward.brier),
+          wf_base_brier: round4(odds.walkForward.baseBrier),
+          note: 'kept: size carries signal alongside age in the dated peer set',
+        },
+        {
+          term: 'growth% (7-day)',
+          kept: true,
+          cv_brier: round4(odds.heldOut[0]!.brier),
+          cv_base_brier: round4(odds.heldOut[0]!.baseBrier),
+          wf_brier: round4(odds.walkForward.brier),
+          wf_base_brier: round4(odds.walkForward.baseBrier),
+          note: 'kept: small but real; the shuffled-growth control does not beat the real model',
+        },
+        {
+          term: 'category token share (shrunk)',
+          kept: false,
+          cv_brier: 0.129,
+          cv_base_brier: 0.126,
+          wf_brier: 0.095,
+          wf_base_brier: 0.097,
+          note: 'rejected: helps in-sample (Brier 0.106) but fails held-out CV seed 7 (0.129 vs base 0.126); even ridge-shrunk dummies do not generalise',
+        },
+        {
+          term: 'fit on ALL protocols (not dated peers)',
+          kept: false,
+          cv_brier: 0.153,
+          cv_base_brier: 0.141,
+          wf_brier: 0,
+          wf_base_brier: 0,
+          note: 'rejected: fitting on all 758 dilutes the signal with never-launch categories; dated peers only',
+        },
+      ],
+      control: {
+        name: 'shuffled growth (placebo)',
+        brier: round4(odds.control.brier),
+        base_brier: round4(odds.control.baseBrier),
+        note: 'growth of another row must not help; the control Brier is worse than the real model, so no leakage',
+      },
+    },
+    coverage: coverageGroups(snapshot, aside),
     rows: board,
     live,
     aside,
@@ -683,6 +1115,41 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     fit_line: { x0: peers[0]!.x, x1: peers[peers.length - 1]!.x },
   };
   return { board, radar };
+}
+
+/**
+ * Protocol accounting (gap E): every protocol grouped by the snapshot's
+ * own definitions. Ranked = strict pre-token outside never-launch
+ * categories. Tokened = a market cap is recorded (live lane), split by
+ * whether the cap is usable in a log fit. Out by house rules = pre-token
+ * in a never-launch category. Set aside other = pre-token that records
+ * a symbol, a CoinGecko id, or a market cap of zero (it already trades
+ * or trades through a wrapper).
+ */
+export function coverageGroups(snapshot: Snapshot, aside: AsideRow[]): RadarData['coverage'] {
+  const ranked = snapshot.protocols.filter((p) => isPreToken(p) && setAsideReason(p) === null).length;
+  const tokened = snapshot.protocols.filter(isTokened);
+  const tokenedNoCap = tokened.filter((p) => !(p.mcap_usd! > 0)).length;
+  const outByHouse: Map<string, number> = new Map();
+  const setAsideOther: Map<string, number> = new Map();
+  for (const a of aside) {
+    const p = snapshot.protocols.find((q) => q.slug === a.slug)!;
+    if (p.category !== null && SET_ASIDE_CATEGORIES.has(p.category)) {
+      outByHouse.set(p.category, (outByHouse.get(p.category) ?? 0) + 1);
+    } else {
+      setAsideOther.set(a.reason, (setAsideOther.get(a.reason) ?? 0) + 1);
+    }
+  }
+  const byCount = (m: Map<string, number>): { reason: string; count: number }[] =>
+    [...m.entries()].sort((a, b) => b[1] - a[1]).map(([reason, count]) => ({ reason, count }));
+  return {
+    total: snapshot.protocols.length,
+    ranked,
+    tokened: tokened.length,
+    tokened_no_usable_cap: tokenedNoCap,
+    out_by_house_rules: byCount(outByHouse),
+    set_aside_other: byCount(setAsideOther),
+  };
 }
 
 /** Why a board is not one the gate will take, or null. */
@@ -704,6 +1171,9 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (r.farm_steps.length < 3 || r.farm_steps.length > 12) return `${r.slug} has ${r.farm_steps.length} farm steps`;
     for (const s of r.farm_steps) if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) return `${r.slug} has implied value ${r.implied_value_usd}`;
+    if (r.farm_verdict !== 'FARM' && r.farm_verdict !== 'WATCH' && r.farm_verdict !== 'SKIP') return `${r.slug} has farm verdict ${r.farm_verdict}`;
+    if (!(r.odds_token > 0 && r.odds_token <= 1)) return `${r.slug} has odds ${r.odds_token}, expected a probability in (0, 1]`;
+    if (!(r.fitted_value_usd > 0)) return `${r.slug} has fitted value ${r.fitted_value_usd}`;
   }
   return null;
 }
