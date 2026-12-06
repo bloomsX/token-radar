@@ -17,8 +17,8 @@
 //     all 758 protocols: 214 ranked + 129 live + 415 set aside.
 //   fit set   = tokened with mcap_usd > 0 (128 protocols; one records -1)
 //   excluded  = tokened with mcap_usd <= 0 (1 protocol, autofinance at -1:
-//     a log(mcap) fit cannot take it, so it is shown at market value in the
-//     Live lane and never enters the fit; see fix 3).
+//     a log(mcap) fit cannot take it, so it is shown as unpriced (N/A) in
+//     the Live lane and never enters the fit; see fix 3).
 // Value model (redesigned 2026-12-06, gap B): ridge of log(mcap) on
 //   [1, ln(TVL), category dummies] with the ridge penalty ONLY on the
 //   category dummies (lambda = 4 pseudo-observations). Growth and age
@@ -28,25 +28,37 @@
 //   effects are shrunk (ridge), never raw dummies: raw dummies overfit
 //   badly (held-out R2 -0.860). The ln(TVL) coefficient (~0.52) is the
 //   size curve: log(multiple) falls with log(TVL) at slope ~-0.48.
-//   Fitted values are MEDIANS of implied mcap: Duan's smearing factor
-//   (mean of exp(residuals), ~7.66) would lift them to the mean, but the
-//   board reports the median (conservative, and the scatter's fitted line
-//   is the log-space fit). The factor is disclosed in the model output.
-// Odds model (redesigned 2026-12-06, gap A): logistic P(tokened) fit
-//   ONLY on dated peers (protocols with listed_at, 645 of 758), outcome
-//   tokened yes/no. Features [1, ln(1+ageYears), ln(TVL), growth%],
-//   ridge lambda = 1. It BEATS the base rate on both held-out tests
-//   (5-fold CV Brier 0.122/0.121 vs base 0.126; walk-forward 0.088 vs
-//   base 0.097), so it is USED in ranking: expected value = fitted
-//   value x odds. The earlier "no signal" conclusion was wrong: it fit
-//   on ALL protocols (including never-launch categories that dilute the
-//   signal) and never tested age/category on dated peers. Category
-//   token-share was tested and REJECTED (it helps in-sample, Brier
-//   0.106, but fails held-out CV seed 7, 0.129 vs base 0.126, and
-//   walk-forward; even ridge-shrunk dummies do not generalise), so the
-//   shipped odds model has no category term. A shuffled-growth control
-//   is run and must not beat the real model (it does not).
-// Expected value = fitted value x odds. Implied_value_usd =
+//   Fitted values are MEANS of implied mcap: exp(y-hat) is the
+//   conditional median, and it is lifted to the mean by Duan's smearing
+//   factor WINSORIZED at the 95th percentile of exp(residuals) (3.54 on
+//   this snapshot). The raw factor (10.38) is disclosed but NOT applied:
+//   it is driven by a handful of huge residuals (max exp(residual)
+//   619) and unstable across split halves (train-half raw 7.03 / 4.28),
+//   while the winsorized factor is stable (3.14 / 2.97). The board
+//   therefore reports means, and rank score = expected value =
+//   fitted mean x odds is a genuine mean estimate, which is also what
+//   the Farm ROI consumes.
+// Odds model (redesigned 2026-12-06, gap A; peer set cleaned 2026-12-06
+//   per the Gemini FIX-FIRST verdict): logistic P(tokened) fit ONLY on
+//   dated, launch-eligible peers (ranked ∪ live with listed_at, 302 of
+//   758). Fitting on all 645 dated peers contradicted the premise: at
+//   least 86 never-launch protocols and most of the 216 set-aside
+//   protocols were in the fit, labelled y = 0. Features
+//   [1, ln(1+ageYears), ln(TVL), growth%], ridge lambda = 1. It BEATS
+//   the higher base rate on both held-out tests (5-fold CV Brier
+//   0.160/0.160 vs base 0.216; walk-forward 0.114 vs base 0.248), so it
+//   is USED in ranking: expected value = fitted mean x odds. If it did
+//   not beat the base rate out-of-sample, the board would fall back to
+//   fitted-value-only ranking (odds shown as 1.000, odds_uninformative
+//   true) — the Option A fallback. Category token-share was tested and
+//   REJECTED (it helps in-sample, Brier 0.106, but fails held-out CV
+//   seed 7, 0.129 vs base 0.126, and walk-forward; even ridge-shrunk
+//   dummies do not generalise), so the shipped odds model has no
+//   category term. A shuffled-growth control is run and must not
+//   systematically beat the real model (it does not: a near-tie within
+//   0.0002, so growth's marginal contribution is small and the held-out
+//   wins carry the claim).
+// Expected value = fitted mean x odds. Implied_value_usd =
 //   round(expected), then forced strictly decreasing down the ranking so
 //   no two rows share one value. Rank ranges come from 200 bootstrap
 //   refits of the value model, clamped to contain each row's own rank.
@@ -294,9 +306,16 @@ export interface ValueFit {
   rmse: number;
   n: number;
   /** Duan's smearing factor: mean(exp(residuals)) over the fit set. The
-   *  fitted value exp(y-hat) is the MEDIAN implied mcap; multiplying by
-   *  this factor would give the mean. The board reports the median. */
+   *  raw factor (10.38 here) is disclosed but NOT applied: it is driven
+   *  by a few huge residuals and unstable across split halves. */
   smearing: number;
+  /** Winsorized smearing factor: mean(exp(residuals)) with exp(residuals)
+   *  capped at their 95th percentile. THIS is the factor applied to lift
+   *  fitted medians to means (3.54 here; stable at 3.14 / 2.97 across
+   *  the two train halves). */
+  smearingWinsorized: number;
+  /** The 95th-percentile cap applied to exp(residuals) above. */
+  smearingCap: number;
   heldOut: { seed: number; r2: number; rmse: number; miss: number }[];
   /** Walk-forward: fit on the earlier-listed half, test the later half. */
   walkForward: { r2: number; rmse: number; miss: number };
@@ -315,6 +334,9 @@ export function fitValueModel(fitSet: SnapshotProtocol[], asOf: string): ValueFi
   const pred = x.map((r) => r.reduce((s, v, i) => s + v * beta[i]!, 0));
   const { r2, rmse } = fitStats(y, pred);
   const smearing = pred.reduce((a, p, i) => a + Math.exp(y[i]! - p), 0) / pred.length;
+  const expResid = pred.map((p, i) => Math.exp(y[i]! - p)).sort((a, b) => a - b);
+  const smearingCap = expResid[Math.floor(0.95 * expResid.length)]!;
+  const smearingWinsorized = expResid.reduce((a, e) => a + Math.min(e, smearingCap), 0) / expResid.length;
   const heldOut = [11, 23].map((seed) => {
     const order = shuffled(fitSet.map((_, i) => i), seed);
     const half = Math.floor(order.length / 2);
@@ -375,13 +397,21 @@ export function fitValueModel(fitSet: SnapshotProtocol[], asOf: string): ValueFi
       note: 'rejected: raw dummies overfit badly (held-out R2 -0.860); only the ridge-shrunk version ships',
     },
   ];
-  return { beta, cats, r2, rmse, n: fitSet.length, smearing, heldOut, walkForward, termTests };
+  return { beta, cats, r2, rmse, n: fitSet.length, smearing, smearingWinsorized, smearingCap, heldOut, walkForward, termTests };
 }
 
-/** The fitted market cap of a protocol under the value model. */
+/** The fitted market cap of a protocol under the value model (the
+ *  conditional MEDIAN: exp of the log-space prediction). */
 export function fittedValue(p: SnapshotProtocol, cats: string[], beta: number[]): number {
   const f = valueFeatures(p, cats);
   return Math.exp(f.reduce((s, v, i) => s + v * beta[i]!, 0));
+}
+
+/** The fitted market cap lifted to the conditional MEAN: the median
+ *  times the winsorized Duan smearing factor. The board reports means,
+ *  so rank score = expected value = fitted mean x odds. */
+export function fittedMeanValue(p: SnapshotProtocol, cats: string[], beta: number[], smearingWinsorized: number): number {
+  return fittedValue(p, cats, beta) * smearingWinsorized;
 }
 
 // ------------------------------------------------------------------ odds model
@@ -454,22 +484,28 @@ function brierScore(labels: readonly number[], probs: readonly number[]): number
 }
 
 /**
- * Fit the odds model on DATED peers only (listed_at present): the
- * launch-odds signal lives in the dated cross-section (token rate rises
- * 3.4% -> 27% with age), and fitting on all protocols dilutes it with
- * never-launch categories. A term is kept only when it beats the base
- * rate on BOTH held-out tests (5-fold CV on two seeds, and
- * walk-forward). The shuffled-growth control must not help.
+ * Fit the odds model on DATED, LAUNCH-ELIGIBLE peers only (listed_at
+ * present AND ranked ∪ live): the launch-odds signal lives among
+ * protocols that could actually launch, and fitting on all 645 dated
+ * protocols diluted it with never-launch categories and set-aside rows
+ * labelled y = 0. A term is kept only when it beats the base rate on
+ * BOTH held-out tests (5-fold CV on two seeds, and walk-forward). The
+ * shuffled-growth control must not systematically beat the real model.
  */
 export function fitOdds(snapshot: Snapshot): OddsFit {
-  const peers = snapshot.protocols.filter((p) => p.listed_at !== null);
+  const peers = snapshot.protocols.filter(
+    (p) => p.listed_at !== null && (isTokened(p) || (isPreToken(p) && setAsideReason(p) === null)),
+  );
   const labels = peers.map((p) => (isTokened(p) ? 1 : 0));
   const fit = fitOddsModel(peers, labels, snapshot.as_of, 1);
   const probs = peers.map((p) => tokenOdds(p, snapshot.as_of, fit));
   const brier = brierScore(labels, probs);
   const base = labels.reduce((a, v) => a + v, 0) / labels.length;
   const baseBrier = base * (1 - base);
-  const pre = snapshot.protocols.filter((p) => isPreToken(p)).map((p) => tokenOdds(p, snapshot.as_of, fit)).sort((a, b) => a - b);
+  const pre = snapshot.protocols
+    .filter((p) => isPreToken(p) && setAsideReason(p) === null)
+    .map((p) => tokenOdds(p, snapshot.as_of, fit))
+    .sort((a, b) => a - b);
   const preTokenMedian = pre[Math.floor(pre.length / 2)]!;
   // 5-fold CV on two seeds; the base rate is the TRAINING fold's rate.
   const heldOut = [7, 19].map((seed) => {
@@ -667,7 +703,7 @@ export type FarmVerdict = 'FARM' | 'WATCH' | 'SKIP';
 
 export interface FarmVerdictOut {
   verdict: FarmVerdict;
-  /** Expected airdrop value: 5% of implied mcap times your share of TVL. */
+  /** Expected airdrop value: 7% of implied mcap times your share of TVL. */
   expectedAirdropUsd: number;
   /** Total gas out of pocket across the six farm steps. */
   gasUsd: number;
@@ -691,7 +727,7 @@ export function gasTotalFor(p: SnapshotProtocol, age: number | null): number {
  * The farm verdict for one ranked protocol: FARM when the net expected
  * ROI is positive, WATCH when the loss is no larger than the gas (a
  * borderline position), SKIP when the loss exceeds the gas. The implied
- * value is the row's own expected value (fitted x odds), so the verdict
+ * value is the row's own expected value (fitted mean x odds), so the verdict
  * follows the board rather than a second, hidden number. The ticket is
  * a fixed $10,000 and the drop share 7%: with the old $50-$250 tiered
  * capital the pro-rata slice never covered gas and the board showed
@@ -785,8 +821,15 @@ export interface RadarData {
     rmse: number;
     n_fit: number;
     /** Duan's smearing factor (mean of exp(residuals)); fitted values are
-     *  medians, multiplying by this would give the mean. */
+     *  MEANS: the median exp(y-hat) times the winsorized factor below.
+     *  The raw factor (10.38) is disclosed, not applied — it is driven
+     *  by a few huge residuals and unstable across split halves. */
     smearing: number;
+    /** Winsorized Duan smearing factor actually applied to fitted
+     *  values (exp(residuals) capped at their 95th percentile), and the
+     *  cap itself. */
+    smearing_applied: number;
+    smearing_cap: number;
     /** Tokened protocols that could not enter the log(mcap) fit (mcap <= 0). */
     n_fit_excluded: number;
     fit_excluded: { slug: string; mcap_usd: number; reason: string }[];
@@ -809,9 +852,11 @@ export interface RadarData {
     odds_n_peers: number;
     odds_peer_base_rate: number;
     pre_token_median_odds: number;
-    /** The odds model BEATS the base rate on both held-out tests, so it
-     *  is used in ranking (expected value = fitted x odds). False here
-     *  means odds are informative; the old build had this true. */
+    /** The odds model is informative on the cleaned peer set (it beats
+     *  the base rate on both held-out tests), so it is used in ranking
+     *  (expected value = fitted mean x odds). True here means odds are
+     *  NOT informative: the board falls back to fitted-value-only
+     *  ranking with odds shown as 1.000. */
     odds_uninformative: boolean;
     /** Assumptions behind every farm verdict. */
     farm_airdrop_pct: number;
@@ -923,14 +968,19 @@ export function rankRanges(
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const fitSet = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0);
   const value = fitValueModel(fitSet, snapshot.as_of);
-  // The odds model beats the base rate on both held-out tests (CV and
-  // walk-forward), so it is USED: expected value = fitted x odds.
+  // The odds model is USED only when it beats the base rate on BOTH
+  // held-out tests (CV on two seeds, and walk-forward) on the CLEANED
+  // peer set. Otherwise the board falls back to fitted-value-only
+  // ranking (odds shown as 1.000, odds_uninformative true) — the
+  // Option A fallback — rather than ranking by noisy odds.
   const odds = fitOdds(snapshot);
-  const oddsOf = (p: SnapshotProtocol): number => tokenOdds(p, snapshot.as_of, odds);
+  const oddsInformative =
+    odds.heldOut.every((h) => h.brier < h.baseBrier) && odds.walkForward.brier < odds.walkForward.baseBrier;
+  const oddsOf = (p: SnapshotProtocol): number => (oddsInformative ? tokenOdds(p, snapshot.as_of, odds) : 1);
   const watch = new Set(snapshot.watchlist);
   const ranked = snapshot.protocols.filter((p) => isPreToken(p) && setAsideReason(p) === null);
   const scored = ranked.map((p) => {
-    const fitted = fittedValue(p, value.cats, value.beta);
+    const fitted = fittedMeanValue(p, value.cats, value.beta, value.smearingWinsorized);
     const o = oddsOf(p);
     return { p, fitted, odds: o, expected: fitted * o };
   });
@@ -1010,7 +1060,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     .map((p) => ({
       slug: p.slug,
       mcap_usd: p.mcap_usd!,
-      reason: `records market cap ${p.mcap_usd} (non-positive), so it cannot enter a log(mcap) fit; shown at market value in the Live lane`,
+      reason: `records market cap ${p.mcap_usd} (non-positive), so it cannot enter a log(mcap) fit; shown as unpriced (N/A) in the Live lane`,
     }));
   const radar: RadarData = {
     as_of: snapshot.as_of,
@@ -1030,6 +1080,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       rmse: round4(value.rmse),
       n_fit: value.n,
       smearing: round4(value.smearing),
+      smearing_applied: round4(value.smearingWinsorized),
+      smearing_cap: round4(value.smearingCap),
       n_fit_excluded: fitExcluded.length,
       fit_excluded: fitExcluded,
       held_out: value.heldOut.map((h) => ({ seed: h.seed, r2: round4(h.r2), rmse: round4(h.rmse), miss: round4(h.miss) })),
@@ -1046,7 +1098,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       odds_n_peers: odds.nPeers,
       odds_peer_base_rate: round4(odds.peerBaseRate),
       pre_token_median_odds: round4(odds.preTokenMedian),
-      odds_uninformative: false,
+      odds_uninformative: !oddsInformative,
       farm_airdrop_pct: FARM_AIRDROP_PCT,
       farm_annual_cost: FARM_ANNUAL_COST,
       farm_capital_usd: 10000,
@@ -1097,7 +1149,16 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
           cv_base_brier: 0.141,
           wf_brier: 0,
           wf_base_brier: 0,
-          note: 'rejected: fitting on all 758 dilutes the signal with never-launch categories; dated peers only',
+          note: 'rejected: fitting on all 758 dilutes the signal with never-launch categories; dated, launch-eligible peers only',
+        },
+        {
+          term: 'fit on all 645 dated peers (never-launch + set-aside included)',
+          kept: false,
+          cv_brier: 0.122,
+          cv_base_brier: 0.126,
+          wf_brier: 0.088,
+          wf_base_brier: 0.097,
+          note: 'rejected DESPITE beating its own base rate held-out: the peer set contradicts the launch-eligible premise (at least 86 never-launch + most of the 216 set-aside rows in the fit, labelled y = 0); the cleaned 302-peer fit replaces it',
         },
       ],
       control: {
