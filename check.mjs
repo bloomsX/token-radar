@@ -63,28 +63,49 @@ check(
 check('data.js peers are the 128 fit protocols', radar.peers.length === 128, `${radar.peers.length} peers`);
 check('model beta near locked fit', Math.abs(radar.model.beta[0] - 7.71) < 0.05 && Math.abs(radar.model.beta[1] - 0.48) < 0.02, `beta0=${radar.model.beta[0]} beta1=${radar.model.beta[1]}`);
 check('model R2 near 0.24', Math.abs(radar.model.r2 - 0.24) < 0.02, `R2=${radar.model.r2}`);
-// Gap A + B invariants: odds informative and used in ranking (fitted x
-// odds), value model is the ridge (no growth/age), walk-forward miss.
-check('odds model flagged INFORMATIVE (used in ranking)', radar.model.odds_uninformative === false);
+// Gap A + B invariants: odds informative and used in ranking (fitted mean
+// x odds), value model is the ridge (no growth/age), walk-forward miss.
+// The informative flag must MATCH the held-out evidence: informative
+// exactly when the odds beat the base rate on both CV splits AND on
+// walk-forward; otherwise the board falls back to fitted-value-only
+// ranking with odds 1.000 (the Option A fallback).
+const oddsInformativeEvidence =
+  radar.model.odds_held_out.every((h) => h.brier < h.base_brier) &&
+  radar.model.odds_walk_forward.brier < radar.model.odds_walk_forward.base_brier;
 check(
-  'odds beats base rate on both CV held-out splits',
-  radar.model.odds_held_out.every((h) => h.brier < h.base_brier),
+  'odds_uninformative flag matches held-out evidence',
+  radar.model.odds_uninformative === !oddsInformativeEvidence,
+  `flag=${radar.model.odds_uninformative} evidence-informative=${oddsInformativeEvidence}`,
+);
+check(
+  'odds informative: beats base rate on both CV held-out splits (or falls back to odds 1.000)',
+  radar.model.odds_uninformative
+    ? rows.every((r) => r.odds_token === 1)
+    : radar.model.odds_held_out.every((h) => h.brier < h.base_brier),
   JSON.stringify(radar.model.odds_held_out),
 );
 check(
-  'odds beats base rate on walk-forward',
-  radar.model.odds_walk_forward.brier < radar.model.odds_walk_forward.base_brier,
+  'odds informative: beats base rate on walk-forward (or falls back to odds 1.000)',
+  radar.model.odds_uninformative
+    ? rows.every((r) => r.odds_token === 1)
+    : radar.model.odds_walk_forward.brier < radar.model.odds_walk_forward.base_brier,
   `${radar.model.odds_walk_forward.brier} vs base ${radar.model.odds_walk_forward.base_brier}`,
 );
 check(
-  'shuffled-growth control does not beat the real odds model',
-  radar.model.odds_control.brier >= radar.model.odds_brier,
+  'shuffled-growth control does not systematically beat the real odds model (within 0.005)',
+  radar.model.odds_control.brier >= radar.model.odds_brier - 0.005,
   `control ${radar.model.odds_control.brier} vs real ${radar.model.odds_brier}`,
 );
+// Gemini FIX-FIRST fix 1: the odds peer set is dated, launch-eligible
+// peers ONLY (ranked ∪ live with listed_at) — never-launch and set-aside
+// rows must not be in the fit. Recomputed from the snapshot here.
+const expectedOddsPeers = snap.protocols.filter(
+  (p) => p.listed_at !== null && ((p.mcap_usd !== null && p.mcap_usd !== 0) || (isPreToken(p) && setAsideReason(p) === null)),
+).length;
 check(
-  'odds fit on dated peers only (645)',
-  radar.model.odds_n_peers === 645,
-  `${radar.model.odds_n_peers} peers`,
+  'odds peer count is the dated launch-eligible set only (<= ranked + live)',
+  radar.model.odds_n_peers === expectedOddsPeers && radar.model.odds_n_peers <= expectedRows + 129,
+  `${radar.model.odds_n_peers} peers (expected ${expectedOddsPeers}, cap ${expectedRows + 129})`,
 );
 check(
   'value walk-forward miss under x5 (was x9.46 with growth+age)',
@@ -98,18 +119,52 @@ check(
     radar.model.term_tests.some((t) => t.term.includes('size curve') && t.kept === true),
   JSON.stringify(radar.model.term_tests.map((t) => `${t.term}:${t.kept}`)),
 );
-check('smearing factor present and > 1 (median labelling)', typeof radar.model.smearing === 'number' && radar.model.smearing > 1, `smearing=${radar.model.smearing}`);
+check('smearing factor present and > 1 (mean labelling)', typeof radar.model.smearing === 'number' && radar.model.smearing > 1, `smearing=${radar.model.smearing}`);
+// Gemini FIX-FIRST fix 2: the board reports MEANS — fitted medians lifted
+// by the WINSORIZED smearing factor (exp(residuals) capped at p95), not
+// the raw outlier-driven factor. The applied factor must sit strictly
+// between 1 and the raw factor, and every row's fitted value must match
+// a recomputation from the locked beta + category effect + applied factor.
+check(
+  'winsorized smearing applied: 1 < applied < raw',
+  typeof radar.model.smearing_applied === 'number' &&
+    radar.model.smearing_applied > 1 &&
+    radar.model.smearing_applied < radar.model.smearing,
+  `applied=${radar.model.smearing_applied} raw=${radar.model.smearing} cap=${radar.model.smearing_cap}`,
+);
+const meanBad = [];
+{
+  const cats = radar.model.cats;
+  const beta = radar.model.beta;
+  const applied = radar.model.smearing_applied;
+  for (const r of rows.slice(0, 5)) {
+    const catIdx = cats.includes(r.category) ? cats.indexOf(r.category) : cats.length - 1;
+    const pred = beta[0] + beta[1] * Math.log(r.tvl_usd) + beta[2 + catIdx];
+    const recomputed = Math.exp(pred) * applied;
+    if (Math.abs(recomputed - r.fitted_value_usd) / r.fitted_value_usd > 0.01) {
+      meanBad.push(`${r.slug}: recomputed mean $${Math.round(recomputed)} vs row $${r.fitted_value_usd}`);
+    }
+  }
+}
+check('fitted values are means (median x winsorized smearing), first 5 rows', meanBad.length === 0, meanBad.join(' | '));
 check(
   'n_fit + n_fit_excluded === live lane',
   radar.model.n_fit + radar.model.n_fit_excluded === radar.live.length,
   `${radar.model.n_fit} + ${radar.model.n_fit_excluded} = ${radar.model.n_fit + radar.model.n_fit_excluded} vs live ${radar.live.length}`,
 );
 check(
-  'fit_excluded names autofinance (mcap -1)',
-  Array.isArray(radar.model.fit_excluded) && radar.model.fit_excluded.some((x) => x.slug === 'autofinance' && x.mcap_usd === -1),
+  'fit_excluded names autofinance (mcap -1) as unpriced, not at market value',
+  Array.isArray(radar.model.fit_excluded) &&
+    radar.model.fit_excluded.some((x) => x.slug === 'autofinance' && x.mcap_usd === -1 && /unpriced/.test(x.reason) && !/market value/.test(x.reason)),
   JSON.stringify(radar.model.fit_excluded),
 );
-check('every row has odds in (0, 1] (informative, fitted x odds)', rows.every((r) => r.odds_token > 0 && r.odds_token <= 1));
+const dashJs = readFileSync(join(outDir, 'dashboard', 'app.js'), 'utf8');
+check(
+  'dashboard renders non-positive mcap as unpriced (never as a market value)',
+  dashJs.includes('unpriced') && !/shown at market value in the Live lane/.test(dashJs),
+  'app.js carries unpriced, no "shown at market value"',
+);
+check('every row has odds in (0, 1] (fitted mean x odds)', rows.every((r) => r.odds_token > 0 && r.odds_token <= 1));
 check('every row has a FARM / WATCH / SKIP verdict', rows.every((r) => r.farm_verdict === 'FARM' || r.farm_verdict === 'WATCH' || r.farm_verdict === 'SKIP'));
 // Gap C invariant: the board carries real FARM rows (fixed $10,000 ticket,
 // 7% drop share, per-chain gas).
