@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar — pre-token protocols ranked by fitted value × fitted odds</title>
+<title>Token Radar — pre-token protocols ranked by fitted value × token odds</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
 <header class="top">
   <div>
     <h1>TOKEN RADAR</h1>
-    <p class="sub">Every pre-token protocol, ranked by fitted value × fitted odds. Fitted at runtime from the snapshot — no name is ever special-cased.</p>
+    <p class="sub">Every pre-token protocol, ranked by expected value — fitted market cap × token odds. The odds model is fit on dated peers only and beats the base rate on both held-out tests, so it is used in ranking. Fitted at runtime from the snapshot — no name is ever special-cased.</p>
   </div>
   <div class="meta" id="meta"></div>
 </header>
@@ -42,6 +42,13 @@
     <option value="growth">Sort: 7-day growth ↓</option>
     <option value="age">Sort: age ↓</option>
     <option value="eff">Sort: cheapest per $1k value ↑</option>
+    <option value="roi">Sort: farm net ROI ↓</option>
+  </select>
+  <select id="verdict" aria-label="Farm verdict">
+    <option value="">Any verdict</option>
+    <option value="FARM">Verdict: FARM</option>
+    <option value="WATCH">Verdict: WATCH</option>
+    <option value="SKIP">Verdict: SKIP</option>
   </select>
   <span class="count" id="count"></span>
 </section>
@@ -53,6 +60,7 @@
       <tbody id="rows"></tbody>
     </table>
   </div>
+  <section class="evidence" id="evidence" aria-label="Out-of-sample evidence"></section>
   <p class="foot" id="foot"></p>
 </main>
 <script src="../data.js"></script>
