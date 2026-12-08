@@ -80,10 +80,10 @@ writeFileSync(
 
 const m = radar.model;
 process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} watchlist, ${board.length} ranked rows, ${radar.live_size} live set aside, ${radar.aside_size} set aside\n` +
-    `token radar: value ln(mcap) = ${m.beta.map((b) => b.toFixed(3)).join(' ')}  R2=${m.r2} rmse=${m.rmse} (n=${m.n_fit})\n` +
+  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} watchlist, ${board.length} ranked rows, ${radar.live_size} live, ${radar.aside_size} set aside\n` +
+    `token radar: value ln(mcap) = ${m.beta.map((b) => b.toFixed(3)).join(' ')}  R2=${m.r2} rmse=${m.rmse} (n=${m.n_trimmed} of ${m.n_fit} fit, trimmed: ${m.trimmed.join(', ')})\n` +
     `token radar: held-out value R2 ${m.held_out.map((h) => `${h.seed}:${h.r2}`).join(' ')} rmse ${m.held_out.map((h) => `${h.seed}:${h.rmse}`).join(' ')} miss ${m.held_out.map((h) => `${h.seed}:x${h.miss}`).join(' ')} walk-forward miss x${m.walk_forward.miss}\n` +
-    `token radar: odds brier=${m.odds_brier} base=${m.odds_base_brier} held-out ${m.odds_held_out.map((h) => `${h.seed}:${h.brier} vs base ${h.base_brier}`).join(' ')} walk-forward ${m.odds_walk_forward.brier} vs base ${m.odds_walk_forward.base_brier} control ${m.odds_control.brier} pre-median=${m.pre_token_median_odds} peers=${m.odds_n_peers}\n` +
-    `token radar: farm ${board.filter((r) => r.farm_verdict === 'FARM').length} FARM / ${board.filter((r) => r.farm_verdict === 'WATCH').length} WATCH / ${board.filter((r) => r.farm_verdict === 'SKIP').length} SKIP ($10,000 ticket, 7% pool) · total implied $${(board.reduce((a, r) => a + r.implied_value_usd, 0) / 1e9).toFixed(2)}B\n` +
+    `token radar: odds brier=${m.odds_brier} base=${m.odds_base_brier} auc=${m.odds_auc} held-out ${m.odds_held_out.map((h) => `${h.seed}:${h.brier} vs base ${h.base_brier} auc ${h.auc}`).join(' ')} walk-forward ${m.odds_walk_forward.brier} vs base ${m.odds_walk_forward.base_brier} auc ${m.odds_walk_forward.auc} control ${m.odds_control.brier} pre-median=${m.pre_token_median_odds} peers=${m.odds_n_peers}\n` +
+    `token radar: farm ${board.filter((r) => r.farm_verdict === 'FARM').length} FARM / ${board.filter((r) => r.farm_verdict === 'WATCH').length} WATCH / ${board.filter((r) => r.farm_verdict === 'SKIP').length} SKIP ($10,000 ticket, ${m.farm_airdrop_pct * 100}% pool) · total implied $${(board.reduce((a, r) => a + r.implied_value_usd, 0) / 1e9).toFixed(2)}B\n` +
     `token radar: wrote board.json, data.js, dashboard (${dash.length} files), screenshots (${shots.length}), dossier.json\n`,
 );

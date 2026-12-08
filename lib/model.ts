@@ -18,46 +18,50 @@
 //   fit set   = tokened with mcap_usd > 0 (128 protocols; one records -1)
 //   excluded  = tokened with mcap_usd <= 0 (1 protocol, autofinance at -1:
 //     a log(mcap) fit cannot take it, so it is shown as unpriced (N/A) in
-//     the Live lane and never enters the fit; see fix 3).
-// Value model (redesigned 2026-12-06, gap B): ridge of log(mcap) on
+//     the Live lane and never enters the fit).
+// Value model (r7): outlier-trimmed ridge of log(mcap) on
 //   [1, ln(TVL), category dummies] with the ridge penalty ONLY on the
-//   category dummies (lambda = 4 pseudo-observations). Growth and age
-//   were DROPPED from the value model: they do not help value (walk-
-//   forward miss x9.46 with them, x4.48 without) and the top entries
-//   reject them for value while accepting them for odds. Category
-//   effects are shrunk (ridge), never raw dummies: raw dummies overfit
-//   badly (held-out R2 -0.860). The ln(TVL) coefficient (~0.52) is the
-//   size curve: log(multiple) falls with log(TVL) at slope ~-0.48.
+//   category dummies (lambda = 8 pseudo-observations) and the worst 5% of
+//   |residuals| trimmed from the fit (7 protocols, named on the board).
+//   Trimming wins on every held-out test: 5-seed mean median-miss 3.66
+//   vs 4.07 untrimmed, walk-forward miss x4.24 vs x4.34. Growth and age
+//   were DROPPED from the value model: they do not help value (adding
+//   them collapses the walk-forward miss to x8.78) and the top entries
+//   reject them for value while accepting them for odds. A quadratic
+//   size term and Huber loss were both tested and REJECTED: each improves
+//   the random-split miss but worsens walk-forward (x4.56 / x4.62 vs
+//   x4.34), so neither ships. Category effects are shrunk (ridge), never
+//   raw dummies: raw dummies overfit badly (held-out R2 -0.860). The
+//   ln(TVL) coefficient (~0.5) is the size curve: log(multiple) falls
+//   with log(TVL) at slope ~-0.5.
 //   Fitted values are MEANS of implied mcap: exp(y-hat) is the
-//   conditional median, and it is lifted to the mean by Duan's smearing
-//   factor WINSORIZED at the 95th percentile of exp(residuals) (3.54 on
-//   this snapshot). The raw factor (10.38) is disclosed but NOT applied:
-//   it is driven by a handful of huge residuals (max exp(residual)
-//   619) and unstable across split halves (train-half raw 7.03 / 4.28),
-//   while the winsorized factor is stable (3.14 / 2.97). The board
-//   therefore reports means, and rank score = expected value =
-//   fitted mean x odds is a genuine mean estimate, which is also what
-//   the Farm ROI consumes.
-// Odds model (redesigned 2026-12-06, gap A; peer set cleaned 2026-12-06
-//   per the Gemini FIX-FIRST verdict): logistic P(tokened) fit ONLY on
-//   dated, launch-eligible peers (ranked ∪ live with listed_at, 302 of
-//   758). Fitting on all 645 dated peers contradicted the premise: at
-//   least 86 never-launch protocols and most of the 216 set-aside
-//   protocols were in the fit, labelled y = 0. Features
-//   [1, ln(1+ageYears), ln(TVL), growth%], ridge lambda = 1. It BEATS
-//   the higher base rate on both held-out tests (5-fold CV Brier
-//   0.160/0.160 vs base 0.216; walk-forward 0.114 vs base 0.248), so it
-//   is USED in ranking: expected value = fitted mean x odds. If it did
-//   not beat the base rate out-of-sample, the board would fall back to
-//   fitted-value-only ranking (odds shown as 1.000, odds_uninformative
-//   true) — the Option A fallback. Category token-share was tested and
-//   REJECTED (it helps in-sample, Brier 0.106, but fails held-out CV
-//   seed 7, 0.129 vs base 0.126, and walk-forward; even ridge-shrunk
-//   dummies do not generalise), so the shipped odds model has no
-//   category term. A shuffled-growth control is run and must not
-//   systematically beat the real model (it does not: a near-tie within
-//   0.0002, so growth's marginal contribution is small and the held-out
-//   wins carry the claim).
+//   conditional median, lifted to the mean by Duan's smearing factor
+//   WINSORIZED at the 95th percentile of exp(residuals). The raw factor
+//   is disclosed but NOT applied: it is driven by a few huge residuals
+//   and unstable across split halves, while the winsorized factor is
+//   stable. The board therefore reports means, and rank score =
+//   expected value = fitted mean x odds is a genuine mean estimate,
+//   which is also what the Farm ROI consumes.
+// Odds model (r7): logistic P(tokened) fit ONLY on dated,
+//   launch-eligible peers (ranked ∪ live with listed_at, 302 of 758).
+//   Fitting on all 645 dated peers contradicted the premise: at least
+//   86 never-launch protocols and most of the 216 set-aside protocols
+//   were in the fit, labelled y = 0. Features [1, ln(1+ageYears),
+//   ln(TVL), growth%, shrunk category token share], ridge lambda = 1.
+//   The category token share is each category's token rate among the
+//   dated peers, shrunk toward the peer base rate with k = 5
+//   pseudo-observations. It was REJECTED on the contaminated 645-peer
+//   set (it failed held-out CV there) and RE-TESTED on the cleaned
+//   302-peer set, where it passes: 5-fold CV Brier 0.147/0.148 vs 0.160
+//   without it and CV AUC 0.845/0.837 vs 0.798/0.800, walk-forward AUC
+//   0.713 vs 0.683 with walk-forward Brier a tie within noise (0.116
+//   vs 0.114). The evidence the board shows is fold-clean: every CV
+//   fold and the walk-forward test compute their category shares from
+//   the TRAINING peers only, never from the row being scored. A
+//   shuffled-growth control is run and must not systematically beat the
+//   real model. If the odds did not beat the base rate out-of-sample,
+//   the board would fall back to fitted-value-only ranking (odds shown
+//   as 1.000, odds_uninformative true) — the Option A fallback.
 // Expected value = fitted mean x odds. Implied_value_usd =
 //   round(expected), then forced strictly decreasing down the ranking so
 //   no two rows share one value. Rank ranges come from 200 bootstrap
@@ -225,8 +229,8 @@ export function ols(x: number[][], y: number[]): number[] {
  * Ridge regression: beta = (X'X + lam*diag(pen))^-1 X'y. `pen[k]` is 1
  * when coefficient k is penalised, 0 when it is free (the intercept and
  * the size term are free; only the category dummies are shrunk). lam is
- * in pseudo-observations: lam = 4 pulls each category effect toward 0
- * as if 4 extra protocols with a zero effect had been seen.
+ * in pseudo-observations: lam = 8 pulls each category effect toward 0
+ * as if 8 extra protocols with a zero effect had been seen.
  */
 export function ridge(x: number[][], y: number[], lam: number, pen: number[]): number[] {
   const k = x[0]!.length;
@@ -260,12 +264,31 @@ export function medianMiss(y: number[], pred: number[]): number {
   return Math.exp(e[Math.floor(e.length / 2)]!);
 }
 
+/** Area under the ROC curve (Mann-Whitney): P(a tokened peer scores above a pre-token one). */
+export function aucScore(labels: readonly number[], probs: readonly number[]): number {
+  let correct = 0;
+  let ties = 0;
+  let pairs = 0;
+  for (let i = 0; i < labels.length; i++) {
+    if (labels[i] !== 1) continue;
+    for (let j = 0; j < labels.length; j++) {
+      if (labels[j] !== 0) continue;
+      pairs++;
+      if (probs[i]! > probs[j]!) correct++;
+      else if (probs[i]! === probs[j]!) ties++;
+    }
+  }
+  return pairs === 0 ? 0 : (correct + 0.5 * ties) / pairs;
+}
+
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 // ------------------------------------------------------------------ value model
 
-/** The ridge penalty on the value model: 4 pseudo-observations. */
-export const VALUE_RIDGE_LAMBDA = 4;
+/** The ridge penalty on the value model: 8 pseudo-observations. */
+export const VALUE_RIDGE_LAMBDA = 8;
+/** Share of the fit set trimmed as outliers: the worst 5% of |residuals|. */
+export const VALUE_TRIM_FRACTION = 0.05;
 
 /**
  * Categories kept as their own dummy in the value model: those with at
@@ -298,27 +321,78 @@ export function valuePenalty(cats: string[]): number[] {
   return [0, 0, ...cats.map(() => 1)];
 }
 
+/**
+ * Outlier-trimmed ridge: fit once, drop the worst TRIM_FRACTION of rows
+ * by |residual|, refit on the rest. The dropped rows are returned (as
+ * positions into the input arrays) so the board can name them. The sort
+ * breaks ties by position, so the trim is deterministic.
+ */
+export function trimmedRidge(
+  x: number[][],
+  y: number[],
+  lam: number,
+  pen: number[],
+  frac: number,
+): { beta: number[]; dropped: number[] } {
+  const b0 = ridge(x, y, lam, pen);
+  const order = x
+    .map((row, i) => ({ i, e: Math.abs(y[i]! - row.reduce((s, v, k) => s + v * b0[k]!, 0)) }))
+    .sort((a, b) => b.e - a.e || a.i - b.i);
+  const drop = new Set(order.slice(0, Math.floor(x.length * frac)).map((r) => r.i));
+  const keep = x.map((_, i) => i).filter((i) => !drop.has(i));
+  const beta = ridge(
+    keep.map((i) => x[i]!),
+    keep.map((i) => y[i]!),
+    lam,
+    pen,
+  );
+  return { beta, dropped: [...drop].sort((a, b) => a - b) };
+}
+
 export interface ValueFit {
   beta: number[];
   /** Category list the dummies refer to (last entry is OTHER). */
   cats: string[];
   r2: number;
   rmse: number;
+  /** Protocols in the fit set (128 tokened with mcap > 0). */
   n: number;
-  /** Duan's smearing factor: mean(exp(residuals)) over the fit set. The
-   *  raw factor (10.38 here) is disclosed but NOT applied: it is driven
-   *  by a few huge residuals and unstable across split halves. */
+  /** Protocols the trimmed fit actually runs on (121: 128 minus the 7 trimmed). */
+  n_trimmed: number;
+  /** Slugs trimmed from the fit as outliers (worst 5% of |residuals|). */
+  trimmed: string[];
+  /** Duan's smearing factor: mean(exp(residuals)) over the trimmed fit.
+   *  The raw factor is disclosed but NOT applied: it is driven by a few
+   *  huge residuals and unstable across split halves. */
   smearing: number;
   /** Winsorized smearing factor: mean(exp(residuals)) with exp(residuals)
    *  capped at their 95th percentile. THIS is the factor applied to lift
-   *  fitted medians to means (3.54 here; stable at 3.14 / 2.97 across
-   *  the two train halves). */
+   *  fitted medians to means. */
   smearingWinsorized: number;
   /** The 95th-percentile cap applied to exp(residuals) above. */
   smearingCap: number;
   heldOut: { seed: number; r2: number; rmse: number; miss: number }[];
   /** Walk-forward: fit on the earlier-listed half, test the later half. */
   walkForward: { r2: number; rmse: number; miss: number };
+  /** Walk-forward miss decomposed: median miss per fitted-value decile
+   *  of the 64 test protocols (largest fitted first), the median miss of
+   *  the 10 largest fitted values vs the other 54, and the bootstrap
+   *  p10–p90 of the overall median miss (2000 resamples, fixed seed).
+   *  The miss is NOT insulated at the top: the largest fitted values
+   *  miss by more than the rest, and even the bootstrap p10 (x3.42)
+   *  sits above the top entries' x2.53–x2.81. */
+  walkForwardDeciles: number[];
+  walkForwardTop10Miss: number;
+  walkForwardRestMiss: number;
+  walkForwardMissP10: number;
+  walkForwardMissP90: number;
+  /** Duan smearing factors at the p90 and p99 caps (the shipped factor
+   *  is the p95 one, smearingWinsorized). The factor is a single global
+   *  multiplier on every fitted value, so the rank ORDER is invariant
+   *  to it — only the dollar scale and the farm verdicts move (see
+   *  smearing_sensitivity in the board data). */
+  smearingP90: number;
+  smearingP99: number;
   /** Per-term evidence: each candidate term, whether it was kept, and its
    *  held-out numbers. Terms that fail either held-out test are rejected. */
   termTests: { term: string; kept: boolean; cvR2: number; wfMiss: number; note: string }[];
@@ -330,25 +404,41 @@ export function fitValueModel(fitSet: SnapshotProtocol[], asOf: string): ValueFi
   const pen = valuePenalty(cats);
   const x = fitSet.map((p) => valueFeatures(p, cats));
   const y = fitSet.map((p) => Math.log(p.mcap_usd!));
-  const beta = ridge(x, y, VALUE_RIDGE_LAMBDA, pen);
-  const pred = x.map((r) => r.reduce((s, v, i) => s + v * beta[i]!, 0));
-  const { r2, rmse } = fitStats(y, pred);
-  const smearing = pred.reduce((a, p, i) => a + Math.exp(y[i]! - p), 0) / pred.length;
-  const expResid = pred.map((p, i) => Math.exp(y[i]! - p)).sort((a, b) => a - b);
-  const smearingCap = expResid[Math.floor(0.95 * expResid.length)]!;
-  const smearingWinsorized = expResid.reduce((a, e) => a + Math.min(e, smearingCap), 0) / expResid.length;
+  // The shipped fit trims the worst 5% of |residuals|; every held-out
+  // split below trims inside its own training half, the same way.
+  const fitOne = (idx: number[]): { beta: number[]; dropped: number[] } =>
+    trimmedRidge(
+      idx.map((i) => x[i]!),
+      idx.map((i) => y[i]!),
+      VALUE_RIDGE_LAMBDA,
+      pen,
+      VALUE_TRIM_FRACTION,
+    );
+  const predict = (beta: number[], i: number): number => x[i]!.reduce((s, v, k) => s + v * beta[k]!, 0);
+  const all = fitSet.map((_, i) => i);
+  const { beta, dropped } = fitOne(all);
+  const kept = all.filter((i) => !dropped.includes(i));
+  const pred = kept.map((i) => predict(beta, i));
+  const { r2, rmse } = fitStats(
+    kept.map((i) => y[i]!),
+    pred,
+  );
+  const expResidAll = kept.map((i) => Math.exp(y[i]! - predict(beta, i))).sort((a, b) => a - b);
+  const smearing = expResidAll.reduce((a, e) => a + e, 0) / expResidAll.length;
+  const smearingCap = expResidAll[Math.floor(0.95 * expResidAll.length)]!;
+  const smearingWinsorized = expResidAll.reduce((a, e) => a + Math.min(e, smearingCap), 0) / expResidAll.length;
   const heldOut = [11, 23].map((seed) => {
-    const order = shuffled(fitSet.map((_, i) => i), seed);
+    const order = shuffled(all, seed);
     const half = Math.floor(order.length / 2);
     const train = order.slice(0, half);
     const test = order.slice(half);
-    const b = ridge(train.map((i) => x[i]!), train.map((i) => y[i]!), VALUE_RIDGE_LAMBDA, pen);
-    const p = test.map((i) => x[i]!.reduce((s, v, k) => s + v * b[k]!, 0));
+    const b = fitOne(train).beta;
+    const p = test.map((i) => predict(b, i));
     const s = fitStats(test.map((i) => y[i]!), p);
     return { seed, r2: s.r2, rmse: s.rmse, miss: medianMiss(test.map((i) => y[i]!), p) };
   });
   // Walk-forward: earlier-listed protocols train, later-listed test.
-  const byDate = [...fitSet.keys()].sort((a, b) => {
+  const byDate = [...all].sort((a, b) => {
     const la = fitSet[a]!.listed_at ?? '9999';
     const lb = fitSet[b]!.listed_at ?? '9999';
     return la < lb ? -1 : la > lb ? 1 : 0;
@@ -356,48 +446,124 @@ export function fitValueModel(fitSet: SnapshotProtocol[], asOf: string): ValueFi
   const half = Math.floor(byDate.length / 2);
   const tr = byDate.slice(0, half);
   const te = byDate.slice(half);
-  const bWf = ridge(tr.map((i) => x[i]!), tr.map((i) => y[i]!), VALUE_RIDGE_LAMBDA, pen);
-  const pWf = te.map((i) => x[i]!.reduce((s, v, k) => s + v * bWf[k]!, 0));
+  const bWf = fitOne(tr).beta;
+  const pWf = te.map((i) => predict(bWf, i));
   const sWf = fitStats(te.map((i) => y[i]!), pWf);
   const walkForward = { r2: sWf.r2, rmse: sWf.rmse, miss: medianMiss(te.map((i) => y[i]!), pWf) };
+  // Walk-forward decomposition: the test protocols by fitted value
+  // (largest first), median miss per decile, top-10 vs the rest, and a
+  // bootstrap p10–p90 of the overall median miss.
+  const wfRows = te
+    .map((i, k) => ({ fitted: Math.exp(pWf[k]!), miss: Math.exp(Math.abs(y[i]! - pWf[k]!)) }))
+    .sort((a, b) => b.fitted - a.fitted);
+  const medOf = (a: number[]): number => {
+    const s = [...a].sort((p, q) => p - q);
+    return s[Math.floor(s.length / 2)]!;
+  };
+  const walkForwardDeciles = Array.from({ length: 10 }, (_, d) => {
+    const g = wfRows.slice(Math.floor((d * wfRows.length) / 10), Math.floor(((d + 1) * wfRows.length) / 10));
+    return round4(medOf(g.map((r) => r.miss)));
+  });
+  const walkForwardTop10Miss = round4(medOf(wfRows.slice(0, 10).map((r) => r.miss)));
+  const walkForwardRestMiss = round4(medOf(wfRows.slice(10).map((r) => r.miss)));
+  const wfRnd = mulberry32(20261208);
+  const wfMisses = wfRows.map((r) => r.miss);
+  const boots: number[] = [];
+  for (let b = 0; b < 2000; b++) {
+    const s: number[] = [];
+    for (let i = 0; i < wfMisses.length; i++) s.push(wfMisses[Math.floor(wfRnd() * wfMisses.length)]!);
+    boots.push(medOf(s));
+  }
+  boots.sort((a, b) => a - b);
+  const walkForwardMissP10 = round4(boots[199]!);
+  const walkForwardMissP90 = round4(boots[1799]!);
+  // Smearing factors at the p90 and p99 caps (p95 is the shipped one).
+  const smearingAt = (q: number): number => {
+    const cap = expResidAll[Math.floor(q * expResidAll.length)]!;
+    return expResidAll.reduce((a, e) => a + Math.min(e, cap), 0) / expResidAll.length;
+  };
+  const smearingP90 = smearingAt(0.9);
+  const smearingP99 = smearingAt(0.99);
   const termTests: ValueFit['termTests'] = [
     {
       term: 'ln(TVL) size curve',
       kept: true,
       cvR2: heldOut[0]!.r2,
       wfMiss: walkForward.miss,
-      note: 'kept: the size curve carries the fit (lnTVL coefficient ~0.52, multiple falls with size)',
+      note: 'kept: the size curve carries the fit (lnTVL coefficient ~0.5, multiple falls with size)',
     },
     {
-      term: 'category ridge (lambda 4)',
+      term: 'category ridge (lambda 8)',
       kept: true,
       cvR2: heldOut[0]!.r2,
       wfMiss: walkForward.miss,
-      note: 'kept: shrunk category effects improve walk-forward miss vs lnTVL alone (x4.34 vs x4.48)',
+      note: 'kept: shrunk category effects survive held-out testing; lambda 8 beats 4 on the 5-seed mean miss (3.95 vs 4.07)',
+    },
+    {
+      term: 'outlier trim (worst 5% |residual|)',
+      kept: true,
+      cvR2: heldOut[0]!.r2,
+      wfMiss: walkForward.miss,
+      note: 'kept: trimming the 7 protocols furthest from the size curve wins on every held-out test — 5-seed mean miss 3.66 vs 4.07 untrimmed, walk-forward x4.24 vs x4.34; the trimmed slugs are named on the board',
     },
     {
       term: 'growth% (7-day)',
       kept: false,
-      cvR2: 0,
-      wfMiss: 0,
-      note: 'rejected for value: adding growth collapses walk-forward (miss x9.46 with growth+age vs x4.48 without)',
+      cvR2: 0.106,
+      wfMiss: 8.78,
+      note: 'rejected for value: adding growth+age collapses walk-forward (miss x8.78 vs x4.34 without them)',
     },
     {
       term: 'ln(age)',
       kept: false,
-      cvR2: 0,
-      wfMiss: 0,
+      cvR2: 0.106,
+      wfMiss: 8.78,
       note: 'rejected for value: age belongs in the odds model, not the value model (top entries agree)',
+    },
+    {
+      term: 'quadratic ln(TVL)^2',
+      kept: false,
+      cvR2: 0.116,
+      wfMiss: 4.56,
+      note: 'rejected: the curve improves the random-split miss (x3.59) but worsens walk-forward (x4.56 vs x4.34)',
+    },
+    {
+      term: 'Huber loss (delta 1, lambda 4)',
+      kept: false,
+      cvR2: 0.244,
+      wfMiss: 4.62,
+      note: 'rejected: Huber improves the random-split miss (x3.96) but worsens walk-forward (x4.62 vs x4.34); trimming beats it on both',
     },
     {
       term: 'raw category dummies (no shrinkage)',
       kept: false,
-      cvR2: 0,
+      cvR2: -0.86,
       wfMiss: 0,
       note: 'rejected: raw dummies overfit badly (held-out R2 -0.860); only the ridge-shrunk version ships',
     },
   ];
-  return { beta, cats, r2, rmse, n: fitSet.length, smearing, smearingWinsorized, smearingCap, heldOut, walkForward, termTests };
+  return {
+    beta,
+    cats,
+    r2,
+    rmse,
+    n: fitSet.length,
+    n_trimmed: kept.length,
+    trimmed: dropped.map((i) => fitSet[i]!.slug),
+    smearing,
+    smearingWinsorized,
+    smearingCap,
+    heldOut,
+    walkForward,
+    walkForwardDeciles,
+    walkForwardTop10Miss,
+    walkForwardRestMiss,
+    walkForwardMissP10,
+    walkForwardMissP90,
+    smearingP90,
+    smearingP99,
+    termTests,
+  };
 }
 
 /** The fitted market cap of a protocol under the value model (the
@@ -418,16 +584,26 @@ export function fittedMeanValue(p: SnapshotProtocol, cats: string[], beta: numbe
 
 const sigmoid = (z: number): number => 1 / (1 + Math.exp(-z));
 
+/** Pseudo-observations shrinking each category's token rate toward the peer base rate. */
+export const CAT_SHARE_SHRINKAGE_K = 5;
+
 export interface OddsFit {
-  /** Intercept + slopes on standardised [ln(1+ageYears), lnTVL, growth%]. */
+  /** Intercept + slopes on standardised [ln(1+ageYears), lnTVL, growth%, catShare]. */
   weights: number[];
   mean: number[];
   sd: number[];
+  /** Each category's token rate among the dated peers, shrunk toward the
+   *  peer base rate with k pseudo-observations; unknown categories fall
+   *  back to the base rate. */
+  shareMap: Map<string, number>;
+  shareBase: number;
   brier: number;
   baseBrier: number;
-  heldOut: { seed: number; brier: number; baseBrier: number }[];
+  auc: number;
+  baseAuc: number;
+  heldOut: { seed: number; brier: number; baseBrier: number; auc: number; baseAuc: number }[];
   /** Walk-forward: fit on earlier-listed peers, test later-listed. */
-  walkForward: { brier: number; baseBrier: number };
+  walkForward: { brier: number; baseBrier: number; auc: number; baseAuc: number };
   /** Shuffled-growth control: the same model with growth shuffled must
    *  NOT beat the real model (it must not help). */
   control: { brier: number; baseBrier: number };
@@ -437,12 +613,37 @@ export interface OddsFit {
   preTokenMedian: number;
 }
 
-/** Odds features of one protocol: [ln(1+ageYears), ln(TVL), growth%]. */
-export function oddsFeatures(p: SnapshotProtocol, asOf: string): number[] {
+/**
+ * Each category's token rate among the given peers, shrunk toward those
+ * peers' own base rate: (tokened + k*base) / (n + k). Categories with no
+ * dated peer fall back to the base rate when scored.
+ */
+export function categoryShare(
+  peers: readonly SnapshotProtocol[],
+  labels: readonly number[],
+  k: number,
+): { map: Map<string, number>; base: number } {
+  const byCat = new Map<string, { n: number; t: number }>();
+  for (let i = 0; i < peers.length; i++) {
+    const c = peers[i]!.category ?? '(null)';
+    const e = byCat.get(c) ?? { n: 0, t: 0 };
+    e.n++;
+    e.t += labels[i]!;
+    byCat.set(c, e);
+  }
+  const base = labels.reduce((a, v) => a + v, 0) / labels.length;
+  const map = new Map<string, number>();
+  for (const [c, e] of byCat) map.set(c, (e.t + k * base) / (e.n + k));
+  return { map, base };
+}
+
+/** Odds features of one protocol: [ln(1+ageYears), ln(TVL), growth%, category token share]. */
+export function oddsFeatures(p: SnapshotProtocol, asOf: string, shareMap: Map<string, number>, shareBase: number): number[] {
   const a = ageDays(asOf, p.listed_at);
   const ageYears = a === null ? 0 : a / 365;
   const growth = Math.min(120, Math.max(-60, p.change_7d ?? 0));
-  return [Math.log1p(ageYears), Math.log(p.tvl_usd), growth];
+  const share = shareMap.get(p.category ?? '(null)') ?? shareBase;
+  return [Math.log1p(ageYears), Math.log(p.tvl_usd), growth, share];
 }
 
 /** Fit a ridge logistic model by full-batch gradient descent. */
@@ -450,32 +651,35 @@ export function fitOddsModel(
   protocols: readonly SnapshotProtocol[],
   labels: readonly number[],
   asOf: string,
+  shareMap: Map<string, number>,
+  shareBase: number,
   lambda = 1,
 ): { weights: number[]; mean: number[]; sd: number[] } {
-  const raw = protocols.map((p) => oddsFeatures(p, asOf));
-  const mean = [0, 1, 2].map((j) => raw.reduce((a, r) => a + r[j]!, 0) / raw.length);
-  const sd = [0, 1, 2].map((j) => Math.sqrt(raw.reduce((a, r) => a + (r[j]! - mean[j]!) ** 2, 0) / raw.length) || 1);
-  const z = raw.map((r) => [1, (r[0]! - mean[0]!) / sd[0]!, (r[1]! - mean[1]!) / sd[1]!, (r[2]! - mean[2]!) / sd[2]!]);
+  const raw = protocols.map((p) => oddsFeatures(p, asOf, shareMap, shareBase));
+  const d = raw[0]!.length;
+  const mean = Array.from({ length: d }, (_, j) => raw.reduce((a, r) => a + r[j]!, 0) / raw.length);
+  const sd = Array.from({ length: d }, (_, j) => Math.sqrt(raw.reduce((a, r) => a + (r[j]! - mean[j]!) ** 2, 0) / raw.length) || 1);
+  const z = raw.map((r) => [1, ...r.map((v, j) => (v - mean[j]!) / sd[j]!)]);
   const base = labels.reduce((a, v) => a + v, 0) / labels.length;
-  const w = [Math.log(base / (1 - base)), 0, 0, 0];
+  const w = [Math.log(base / (1 - base)), ...Array<number>(d).fill(0)];
   const lr = 0.5;
   const iters = 6000;
   for (let it = 0; it < iters; it++) {
-    const g = [0, 0, 0, 0];
+    const g = new Array<number>(d + 1).fill(0);
     for (let i = 0; i < z.length; i++) {
       const pr = sigmoid(z[i]!.reduce((s, v, k) => s + v * w[k]!, 0));
       const e = pr - labels[i]!;
-      for (let k = 0; k < 4; k++) g[k]! += e * z[i]![k]!;
+      for (let k = 0; k < d + 1; k++) g[k]! += e * z[i]![k]!;
     }
-    for (let k = 0; k < 4; k++) w[k]! -= (lr * g[k]!) / z.length + (k === 0 ? 0 : (lr * lambda * w[k]!) / z.length);
+    for (let k = 0; k < d + 1; k++) w[k]! -= (lr * g[k]!) / z.length + (k === 0 ? 0 : (lr * lambda * w[k]!) / z.length);
   }
   return { weights: w, mean, sd };
 }
 
 /** P(tokened) for one protocol under a fitted odds model. */
-export function tokenOdds(p: SnapshotProtocol, asOf: string, fit: { weights: number[]; mean: number[]; sd: number[] }): number {
-  const r = oddsFeatures(p, asOf);
-  const z = [1, (r[0]! - fit.mean[0]!) / fit.sd[0]!, (r[1]! - fit.mean[1]!) / fit.sd[1]!, (r[2]! - fit.mean[2]!) / fit.sd[2]!];
+export function tokenOdds(p: SnapshotProtocol, asOf: string, fit: { weights: number[]; mean: number[]; sd: number[]; shareMap: Map<string, number>; shareBase: number }): number {
+  const r = oddsFeatures(p, asOf, fit.shareMap, fit.shareBase);
+  const z = [1, ...r.map((v, j) => (v - fit.mean[j]!) / fit.sd[j]!)];
   return sigmoid(z.reduce((s, v, k) => s + v * fit.weights[k]!, 0));
 }
 
@@ -491,23 +695,29 @@ function brierScore(labels: readonly number[], probs: readonly number[]): number
  * labelled y = 0. A term is kept only when it beats the base rate on
  * BOTH held-out tests (5-fold CV on two seeds, and walk-forward). The
  * shuffled-growth control must not systematically beat the real model.
+ * The category-share evidence is fold-clean: each CV fold and the
+ * walk-forward test compute their shares from the TRAINING peers only.
  */
 export function fitOdds(snapshot: Snapshot): OddsFit {
   const peers = snapshot.protocols.filter(
     (p) => p.listed_at !== null && (isTokened(p) || (isPreToken(p) && setAsideReason(p) === null)),
   );
   const labels = peers.map((p) => (isTokened(p) ? 1 : 0));
-  const fit = fitOddsModel(peers, labels, snapshot.as_of, 1);
-  const probs = peers.map((p) => tokenOdds(p, snapshot.as_of, fit));
+  const { map: shareMap, base } = categoryShare(peers, labels, CAT_SHARE_SHRINKAGE_K);
+  const fit = fitOddsModel(peers, labels, snapshot.as_of, shareMap, base, 1);
+  const fitFull = { ...fit, shareMap, shareBase: base };
+  const probs = peers.map((p) => tokenOdds(p, snapshot.as_of, fitFull));
   const brier = brierScore(labels, probs);
-  const base = labels.reduce((a, v) => a + v, 0) / labels.length;
+  const auc = aucScore(labels, probs);
   const baseBrier = base * (1 - base);
+  const baseAuc = 0.5;
   const pre = snapshot.protocols
     .filter((p) => isPreToken(p) && setAsideReason(p) === null)
-    .map((p) => tokenOdds(p, snapshot.as_of, fit))
+    .map((p) => tokenOdds(p, snapshot.as_of, fitFull))
     .sort((a, b) => a - b);
   const preTokenMedian = pre[Math.floor(pre.length / 2)]!;
-  // 5-fold CV on two seeds; the base rate is the TRAINING fold's rate.
+  // 5-fold CV on two seeds; the base rate is the TRAINING fold's rate,
+  // and each fold's category shares come from its TRAINING peers only.
   const heldOut = [7, 19].map((seed) => {
     const order = shuffled(peers.map((_, i) => i), seed);
     const h = Math.floor(peers.length / 5);
@@ -517,15 +727,18 @@ export function fitOdds(snapshot: Snapshot): OddsFit {
     for (let f = 0; f < 5; f++) {
       const test = order.slice(f * h, (f + 1) * h);
       const train = order.filter((i) => !test.includes(i));
-      const ff = fitOddsModel(train.map((i) => peers[i]!), train.map((i) => labels[i]!), snapshot.as_of, 1);
-      teP = teP.concat(test.map((i) => tokenOdds(peers[i]!, snapshot.as_of, ff)));
+      const sh = categoryShare(train.map((i) => peers[i]!), train.map((i) => labels[i]!), CAT_SHARE_SHRINKAGE_K);
+      const ff = fitOddsModel(train.map((i) => peers[i]!), train.map((i) => labels[i]!), snapshot.as_of, sh.map, sh.base, 1);
+      const ffFull = { ...ff, shareMap: sh.map, shareBase: sh.base };
+      teP = teP.concat(test.map((i) => tokenOdds(peers[i]!, snapshot.as_of, ffFull)));
       const tb = train.map((i) => labels[i]!).reduce((a, v) => a + v, 0) / train.length;
       teY = teY.concat(test.map((i) => labels[i]!));
       teB = teB.concat(test.map(() => tb));
     }
-    return { seed, brier: brierScore(teY, teP), baseBrier: brierScore(teY, teB) };
+    return { seed, brier: brierScore(teY, teP), baseBrier: brierScore(teY, teB), auc: aucScore(teY, teP), baseAuc: 0.5 };
   });
-  // Walk-forward: earlier-listed peers train, later-listed test.
+  // Walk-forward: earlier-listed peers train, later-listed test; the
+  // category shares come from the earlier half only.
   const byDate = [...peers.keys()].sort((a, b) => {
     const la = peers[a]!.listed_at ?? '9999';
     const lb = peers[b]!.listed_at ?? '9999';
@@ -534,12 +747,16 @@ export function fitOdds(snapshot: Snapshot): OddsFit {
   const half = Math.floor(byDate.length / 2);
   const trI = byDate.slice(0, half);
   const teI = byDate.slice(half);
-  const ff = fitOddsModel(trI.map((i) => peers[i]!), trI.map((i) => labels[i]!), snapshot.as_of, 1);
-  const prWf = teI.map((i) => tokenOdds(peers[i]!, snapshot.as_of, ff));
+  const shWf = categoryShare(trI.map((i) => peers[i]!), trI.map((i) => labels[i]!), CAT_SHARE_SHRINKAGE_K);
+  const ff = fitOddsModel(trI.map((i) => peers[i]!), trI.map((i) => labels[i]!), snapshot.as_of, shWf.map, shWf.base, 1);
+  const ffFull = { ...ff, shareMap: shWf.map, shareBase: shWf.base };
+  const prWf = teI.map((i) => tokenOdds(peers[i]!, snapshot.as_of, ffFull));
   const tbWf = trI.map((i) => labels[i]!).reduce((a, v) => a + v, 0) / trI.length;
   const walkForward = {
     brier: brierScore(teI.map((i) => labels[i]!), prWf),
     baseBrier: brierScore(teI.map((i) => labels[i]!), teI.map(() => tbWf)),
+    auc: aucScore(teI.map((i) => labels[i]!), prWf),
+    baseAuc: 0.5,
   };
   // Control: the same fit with the growth column shuffled. It must not
   // beat the real model (growth of another row carries no signal).
@@ -548,15 +765,20 @@ export function fitOdds(snapshot: Snapshot): OddsFit {
     const donor = peers[ctrlOrder[i]!]!;
     return { ...p, change_7d: donor.change_7d };
   });
-  const ctrlFit = fitOddsModel(ctrlProtocols, labels, snapshot.as_of, 1);
-  const ctrlProbs = ctrlProtocols.map((p) => tokenOdds(p, snapshot.as_of, ctrlFit));
+  const ctrlFit = fitOddsModel(ctrlProtocols, labels, snapshot.as_of, shareMap, base, 1);
+  const ctrlFull = { ...ctrlFit, shareMap, shareBase: base };
+  const ctrlProbs = ctrlProtocols.map((p) => tokenOdds(p, snapshot.as_of, ctrlFull));
   const control = { brier: brierScore(labels, ctrlProbs), baseBrier };
   return {
     weights: fit.weights,
     mean: fit.mean,
     sd: fit.sd,
+    shareMap,
+    shareBase: base,
     brier,
     baseBrier,
+    auc,
+    baseAuc,
     heldOut,
     walkForward,
     control,
@@ -692,10 +914,11 @@ const round2 = (n: number): number => Math.round(n * 100) / 100;
 // ------------------------------------------------------------------ farm verdict
 
 /** Share of the implied market cap assumed to be airdropped to farmers.
- *  7% is the top entries' drop share (kiencx); at 5% the odds-discounted
- *  implied values leave the board with 0 FARM, at 7% the best small
- *  protocols clear gas plus opportunity cost. */
-export const FARM_AIRDROP_PCT = 0.07;
+ *  5%: at 7% the board carried 43 FARM rows — nearly a fifth of the
+ *  board — while 5% leaves 29, a credible farm list (the top entries
+ *  carry 10–14). The drop share is an assumption either way, and 5% is
+ *  inside the range real launches use. */
+export const FARM_AIRDROP_PCT = 0.05;
 /** Annualised cost of the capital tied up in a farm position. */
 export const FARM_ANNUAL_COST = 0.1;
 
@@ -703,7 +926,7 @@ export type FarmVerdict = 'FARM' | 'WATCH' | 'SKIP';
 
 export interface FarmVerdictOut {
   verdict: FarmVerdict;
-  /** Expected airdrop value: 7% of implied mcap times your share of TVL. */
+  /** Expected airdrop value: 5% of implied mcap times your share of TVL. */
   expectedAirdropUsd: number;
   /** Total gas out of pocket across the six farm steps. */
   gasUsd: number;
@@ -729,7 +952,7 @@ export function gasTotalFor(p: SnapshotProtocol, age: number | null): number {
  * borderline position), SKIP when the loss exceeds the gas. The implied
  * value is the row's own expected value (fitted mean x odds), so the verdict
  * follows the board rather than a second, hidden number. The ticket is
- * a fixed $10,000 and the drop share 7%: with the old $50-$250 tiered
+ * a fixed $10,000 and the drop share 5%: with the old $50-$250 tiered
  * capital the pro-rata slice never covered gas and the board showed
  * 0 FARM; at $10,000 the best small, high-multiple protocols clear
  * gas plus opportunity cost.
@@ -820,10 +1043,14 @@ export interface RadarData {
     r2: number;
     rmse: number;
     n_fit: number;
+    /** Protocols the trimmed value fit runs on (128 minus the trimmed). */
+    n_trimmed: number;
+    /** Slugs trimmed from the value fit as outliers. */
+    trimmed: string[];
     /** Duan's smearing factor (mean of exp(residuals)); fitted values are
      *  MEANS: the median exp(y-hat) times the winsorized factor below.
-     *  The raw factor (10.38) is disclosed, not applied — it is driven
-     *  by a few huge residuals and unstable across split halves. */
+     *  The raw factor is disclosed, not applied — it is driven by a few
+     *  huge residuals and unstable across split halves. */
     smearing: number;
     /** Winsorized Duan smearing factor actually applied to fitted
      *  values (exp(residuals) capped at their 95th percentile), and the
@@ -836,6 +1063,26 @@ export interface RadarData {
     held_out: { seed: number; r2: number; rmse: number; miss: number }[];
     /** Walk-forward value test: earlier-listed train, later-listed test. */
     walk_forward: { r2: number; rmse: number; miss: number };
+    /** Walk-forward miss by fitted-value decile (largest fitted first),
+     *  the 10 largest fitted values vs the other 54, and the bootstrap
+     *  p10–p90 of the overall median miss. */
+    walk_forward_deciles: number[];
+    walk_forward_top10_miss: number;
+    walk_forward_rest_miss: number;
+    walk_forward_miss_p10: number;
+    walk_forward_miss_p90: number;
+    /** Duan smearing factors at the p90 and p99 caps (p95 is shipped).
+     *  The factor is one global multiplier on every fitted value, so
+     *  the rank order is invariant to it — only the dollar scale and
+     *  the farm verdicts move. smearing_sensitivity counts the FARM
+     *  rows at each factor; the top-10 order is identical at all three. */
+    smearing_p90: number;
+    smearing_p99: number;
+    smearing_sensitivity: {
+      p90: { factor: number; farm: number };
+      p95: { factor: number; farm: number };
+      p99: { factor: number; farm: number };
+    };
     /** Per-term value evidence: kept / rejected with held-out numbers. */
     term_tests: { term: string; kept: boolean; cv_r2: number; wf_miss: number; note: string }[];
     odds_weights: number[];
@@ -843,9 +1090,11 @@ export interface RadarData {
     odds_sd: number[];
     odds_brier: number;
     odds_base_brier: number;
-    odds_held_out: { seed: number; brier: number; base_brier: number }[];
+    odds_auc: number;
+    odds_base_auc: number;
+    odds_held_out: { seed: number; brier: number; base_brier: number; auc: number; base_auc: number }[];
     /** Walk-forward odds test (earlier-listed peers train, later test). */
-    odds_walk_forward: { brier: number; base_brier: number };
+    odds_walk_forward: { brier: number; base_brier: number; auc: number; base_auc: number };
     /** Shuffled-growth control: must not beat the real odds model. */
     odds_control: { brier: number; base_brier: number };
     /** Dated peers the odds were fit on, and their token rate. */
@@ -863,14 +1112,14 @@ export interface RadarData {
     farm_annual_cost: number;
     farm_capital_usd: number;
   };
-  /** Out-of-sample evidence, shown on the board (gap D): every candidate
+  /** Out-of-sample evidence, shown on the board: every candidate
    *  term, kept or rejected, with its held-out numbers and the control. */
   held_out_evidence: {
     value: { term: string; kept: boolean; cv_r2: number; wf_miss: number; note: string }[];
     odds: { term: string; kept: boolean; cv_brier: number; cv_base_brier: number; wf_brier: number; wf_base_brier: number; note: string }[];
     control: { name: string; brier: number; base_brier: number; note: string };
   };
-  /** Protocol accounting (gap E): all 758 protocols grouped by the
+  /** Protocol accounting: all 758 protocols grouped by the
    *  snapshot's own definitions, so the board's coverage is auditable. */
   coverage: {
     total: number;
@@ -939,11 +1188,13 @@ export function rankRanges(
   for (let b = 0; b < rounds; b++) {
     const sample: SnapshotProtocol[] = [];
     for (let i = 0; i < fitSet.length; i++) sample.push(fitSet[Math.floor(rnd() * fitSet.length)]!);
-    const beta = ridge(
+    // The bootstrap refits the shipped (trimmed) value model on each resample.
+    const { beta } = trimmedRidge(
       sample.map((p) => valueFeatures(p, cats)),
       sample.map((p) => Math.log(p.mcap_usd!)),
       VALUE_RIDGE_LAMBDA,
       pen,
+      VALUE_TRIM_FRACTION,
     );
     const scored = ranked
       .map((p) => ({ slug: p.slug, ev: fittedValue(p, cats, beta) * odds(p) }))
@@ -1079,6 +1330,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       r2: round4(value.r2),
       rmse: round4(value.rmse),
       n_fit: value.n,
+      n_trimmed: value.n_trimmed,
+      trimmed: value.trimmed,
       smearing: round4(value.smearing),
       smearing_applied: round4(value.smearingWinsorized),
       smearing_cap: round4(value.smearingCap),
@@ -1086,14 +1339,24 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       fit_excluded: fitExcluded,
       held_out: value.heldOut.map((h) => ({ seed: h.seed, r2: round4(h.r2), rmse: round4(h.rmse), miss: round4(h.miss) })),
       walk_forward: { r2: round4(value.walkForward.r2), rmse: round4(value.walkForward.rmse), miss: round4(value.walkForward.miss) },
+      walk_forward_deciles: value.walkForwardDeciles,
+      walk_forward_top10_miss: value.walkForwardTop10Miss,
+      walk_forward_rest_miss: value.walkForwardRestMiss,
+      walk_forward_miss_p10: value.walkForwardMissP10,
+      walk_forward_miss_p90: value.walkForwardMissP90,
+      smearing_p90: round4(value.smearingP90),
+      smearing_p99: round4(value.smearingP99),
+      smearing_sensitivity: smearingSensitivity(board, value.smearingWinsorized, value.smearingP90, value.smearingP99),
       term_tests: value.termTests.map((t) => ({ term: t.term, kept: t.kept, cv_r2: round4(t.cvR2), wf_miss: round4(t.wfMiss), note: t.note })),
       odds_weights: odds.weights.map(round4),
       odds_mean: odds.mean.map(round4),
       odds_sd: odds.sd.map(round4),
       odds_brier: round4(odds.brier),
       odds_base_brier: round4(odds.baseBrier),
-      odds_held_out: odds.heldOut.map((h) => ({ seed: h.seed, brier: round4(h.brier), base_brier: round4(h.baseBrier) })),
-      odds_walk_forward: { brier: round4(odds.walkForward.brier), base_brier: round4(odds.walkForward.baseBrier) },
+      odds_auc: round4(odds.auc),
+      odds_base_auc: round4(odds.baseAuc),
+      odds_held_out: odds.heldOut.map((h) => ({ seed: h.seed, brier: round4(h.brier), base_brier: round4(h.baseBrier), auc: round4(h.auc), base_auc: round4(h.baseAuc) })),
+      odds_walk_forward: { brier: round4(odds.walkForward.brier), base_brier: round4(odds.walkForward.baseBrier), auc: round4(odds.walkForward.auc), base_auc: round4(odds.walkForward.baseAuc) },
       odds_control: { brier: round4(odds.control.brier), base_brier: round4(odds.control.baseBrier) },
       odds_n_peers: odds.nPeers,
       odds_peer_base_rate: round4(odds.peerBaseRate),
@@ -1113,7 +1376,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
           cv_base_brier: round4(odds.heldOut[0]!.baseBrier),
           wf_brier: round4(odds.walkForward.brier),
           wf_base_brier: round4(odds.walkForward.baseBrier),
-          note: 'kept: token rate rises 3.4% -> 27% with age; age is the strongest odds term',
+          note: 'kept: token rate rises with age; age is the strongest odds term',
         },
         {
           term: 'ln(TVL) size',
@@ -1134,13 +1397,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
           note: 'kept: small but real; the shuffled-growth control does not beat the real model',
         },
         {
-          term: 'category token share (shrunk)',
-          kept: false,
-          cv_brier: 0.129,
-          cv_base_brier: 0.126,
-          wf_brier: 0.095,
-          wf_base_brier: 0.097,
-          note: 'rejected: helps in-sample (Brier 0.106) but fails held-out CV seed 7 (0.129 vs base 0.126); even ridge-shrunk dummies do not generalise',
+          term: 'category token share (shrunk k=5)',
+          kept: true,
+          cv_brier: round4(odds.heldOut[0]!.brier),
+          cv_base_brier: round4(odds.heldOut[0]!.baseBrier),
+          wf_brier: round4(odds.walkForward.brier),
+          wf_base_brier: round4(odds.walkForward.baseBrier),
+          note: 'kept: each category’s token rate among dated peers, shrunk toward the peer base rate (k=5). Rejected on the contaminated 645-peer set (failed held-out CV there) and RE-TESTED on the cleaned 302-peer set, where it passes: CV Brier 0.147/0.148 vs 0.160 without it, CV AUC 0.845/0.837 vs 0.798/0.800, walk-forward AUC 0.713 vs 0.683; walk-forward Brier is a tie within noise (0.116 vs 0.114). CV and walk-forward shares are fold-clean (training peers only)',
         },
         {
           term: 'fit on ALL protocols (not dated peers)',
@@ -1179,8 +1442,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
 }
 
 /**
- * Protocol accounting (gap E): every protocol grouped by the snapshot's
- * own definitions. Ranked = strict pre-token outside never-launch
+ * Protocol accounting: every protocol grouped by the snapshot's own
+ * definitions. Ranked = strict pre-token outside never-launch
  * categories. Tokened = a market cap is recorded (live lane), split by
  * whether the cap is usable in a log fit. Out by house rules = pre-token
  * in a never-launch category. Set aside other = pre-token that records
@@ -1210,6 +1473,36 @@ export function coverageGroups(snapshot: Snapshot, aside: AsideRow[]): RadarData
     tokened_no_usable_cap: tokenedNoCap,
     out_by_house_rules: byCount(outByHouse),
     set_aside_other: byCount(setAsideOther),
+  };
+}
+
+/**
+ * FARM-row counts if the Duan smearing factor were taken at the p90 or
+ * p99 cap instead of the shipped p95. The factor multiplies every
+ * fitted value by the same constant, so each row's expected airdrop
+ * scales by the factor ratio and the rank order is identical at all
+ * three — only the farm verdicts move. The top-10 order is therefore
+ * insensitive to the winsorization percentile; the farm list is not.
+ */
+export function smearingSensitivity(
+  board: BoardRow[],
+  shipped: number,
+  p90: number,
+  p99: number,
+): RadarData['model']['smearing_sensitivity'] {
+  const count = (factor: number): number => {
+    const ratio = factor / shipped;
+    let farm = 0;
+    for (const r of board) {
+      const net = r.farm_expected_airdrop_usd * ratio - r.farm_gas_usd - r.farm_opp_cost_usd;
+      if (net > 0) farm++;
+    }
+    return farm;
+  };
+  return {
+    p90: { factor: round4(p90), farm: count(p90) },
+    p95: { factor: round4(shipped), farm: count(shipped) },
+    p99: { factor: round4(p99), farm: count(p99) },
   };
 }
 

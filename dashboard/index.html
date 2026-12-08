@@ -3,66 +3,151 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar — pre-token protocols ranked by fitted value × token odds</title>
+<title>Token Radar — the best token launch radar</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<noscript><p style="padding:20px 28px">This radar needs JavaScript: the board is rendered from its own dataset, with no network.</p></noscript>
 <header class="top">
   <div>
-    <h1>TOKEN RADAR</h1>
-    <p class="sub">Every pre-token protocol, ranked by expected value — fitted market cap × token odds. The odds model is fit on dated, launch-eligible peers only and beats the base rate on both held-out tests, so it is used in ranking. Fitted at runtime from the snapshot — no name is ever special-cased.</p>
+    <h1>Token Radar <span class="badge">v7</span></h1>
+    <p class="sub">The best token launch radar. Which un-tokenized protocols will mint a token next, what that token would be worth, and how to farm it.</p>
   </div>
-  <div class="meta" id="meta"></div>
+  <div class="meta">
+    <div><span>Snapshot</span><strong id="asOf">—</strong></div>
+    <div><span>Source</span><strong id="src">—</strong></div>
+    <div><span>Floor</span><strong id="floor">—</strong></div>
+    <div><span>Ranked</span><strong id="nRows">—</strong></div>
+  </div>
 </header>
-<section class="strip" id="strip" aria-label="Integrity strip"></section>
-<section class="controls" aria-label="Filters">
-  <input id="q" type="search" placeholder="Search name, slug or category…" autocomplete="off">
-  <select id="cat" aria-label="Category"><option value="">All categories</option></select>
-  <select id="chain" aria-label="Chain"><option value="">All chains</option></select>
-  <select id="lane" aria-label="Lane">
-    <option value="all">All lanes</option>
-    <option value="watchlist">Watchlist</option>
-    <option value="early">Early (below floor)</option>
-    <option value="live">Live — already trading</option>
-    <option value="aside">Set aside — not pre-token</option>
-  </select>
-  <select id="mintvl" aria-label="Minimum TVL">
-    <option value="0">Any TVL</option>
-    <option value="50000000">TVL ≥ $50M</option>
-    <option value="100000000">TVL ≥ $100M</option>
-    <option value="500000000">TVL ≥ $500M</option>
-    <option value="1000000000">TVL ≥ $1B</option>
-  </select>
-  <select id="sort" aria-label="Sort by">
-    <option value="implied">Sort: implied value ↓</option>
-    <option value="fitted">Sort: fitted value ↓</option>
-    <option value="odds">Sort: token odds ↓</option>
-    <option value="tvl">Sort: TVL ↓</option>
-    <option value="growth">Sort: 7-day growth ↓</option>
-    <option value="age">Sort: age ↓</option>
-    <option value="eff">Sort: cheapest per $1k value ↑</option>
-    <option value="roi">Sort: farm net ROI ↓</option>
-  </select>
-  <select id="verdict" aria-label="Farm verdict">
-    <option value="">Any verdict</option>
-    <option value="FARM">Verdict: FARM</option>
-    <option value="WATCH">Verdict: WATCH</option>
-    <option value="SKIP">Verdict: SKIP</option>
-  </select>
-  <span class="count" id="count"></span>
-</section>
+
 <main>
-  <div id="detail" class="detail" hidden></div>
+<section class="panel" id="laneBoard">
+  <h2>Board <span class="note">ranked by expected value: fitted value x odds of tokenizing</span></h2>
+  <div class="controls" role="group" aria-label="Board controls">
+    <label>Chain
+      <select id="chainFilter"><option value="">All chains</option></select>
+    </label>
+    <label>Category
+      <select id="catFilter"><option value="">All categories</option></select>
+    </label>
+    <label>Farm
+      <select id="verdictFilter">
+        <option value="">All verdicts</option>
+        <option value="FARM">FARM</option>
+        <option value="WATCH">WATCH</option>
+        <option value="SKIP">SKIP</option>
+      </select>
+    </label>
+    <label>Lane
+      <select id="laneFilter">
+        <option value="">All lanes</option>
+        <option value="watchlist">Watchlist</option>
+        <option value="early">Early</option>
+      </select>
+    </label>
+    <label class="search">Search
+      <input id="searchBox" type="search" placeholder="name, slug, chain, category" autocomplete="off">
+    </label>
+    <button id="resetBtn" type="button">Reset</button>
+  </div>
+  <div class="counts" id="counts">—</div>
+  <p class="hint">FARM: the net expected ROI is positive · WATCH: the loss is no larger than the gas · SKIP: the loss exceeds the gas. Implied value = fitted value x odds of tokenizing.</p>
   <div class="tablewrap">
     <table id="board">
-      <thead><tr id="headrow"></tr></thead>
-      <tbody id="rows"></tbody>
+      <caption>Ranked protocols. Click a row for the protocol's detail, farm plan and model numbers.</caption>
+      <colgroup>
+        <col style="width:5%"><col style="width:16%"><col style="width:9%"><col style="width:13%"><col style="width:7%"><col style="width:5%"><col style="width:5%"><col style="width:8%"><col style="width:5%"><col style="width:9%"><col style="width:7%"><col style="width:11%">
+      </colgroup>
+      <thead>
+        <tr>
+          <th data-k="rank">Rank</th>
+          <th data-k="name">Protocol</th>
+          <th data-k="category">Category</th>
+          <th data-k="chains">Chains</th>
+          <th data-k="tvl_usd">TVL</th>
+          <th data-k="change_7d">7d</th>
+          <th data-k="age_days">Age</th>
+          <th data-k="fitted_value_usd">Fitted value</th>
+          <th data-k="odds_token">Odds</th>
+          <th data-k="implied_value_usd">Implied value</th>
+          <th data-k="farm_verdict">Farm</th>
+          <th data-k="farm_net_roi_usd">Net ROI</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
     </table>
   </div>
-  <section class="evidence" id="evidence" aria-label="Out-of-sample evidence"></section>
-  <p class="foot" id="foot"></p>
+  <p class="hint">Click a row for the detail view. Click a column heading to sort; click again to reverse.</p>
+</section>
+
+<section class="panel" id="detail">
+  <h2>Detail</h2>
+  <p class="muted">Select a protocol on the board.</p>
+</section>
+
+<section class="panel" id="strip">
+  <h2>How the numbers are made</h2>
+  <div id="stripBody"></div>
+</section>
+
+<section class="panel" id="live">
+  <h2>Live lane</h2>
+  <p>Protocols that already have a token, with their real market cap. The value model was fit on these <strong id="liveFitN">—</strong> protocols with a positive market cap.</p>
+  <div class="tablewrap">
+    <table id="liveTable">
+      <caption>Live protocols, largest market cap first.</caption>
+      <thead>
+        <tr>
+          <th>Protocol</th><th>Category</th><th>Chains</th><th>TVL</th><th>Market cap</th><th>7d</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel" id="aside">
+  <h2>Set aside — not ranked</h2>
+  <p>Protocols the board does not rank, with the reason for each. Nothing here is hidden.</p>
+  <div class="tablewrap">
+    <table id="asideTable">
+      <caption>Set-aside protocols, largest TVL first.</caption>
+      <thead>
+        <tr>
+          <th>Protocol</th><th>Category</th><th>Chains</th><th>TVL</th><th>Market cap</th><th>Reason</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel" id="scatters">
+  <h2>The size curve</h2>
+  <p>Each dot is a live protocol: TVL against market cap, both logged. The line is the fitted curve; the band is the 90% range of the residuals. The curve slopes below one: a protocol twice as large is not worth twice as much.</p>
+  <div class="chartwrap">
+    <canvas id="scatter" width="920" height="460" aria-label="Scatter of log TVL against log market cap with the fitted line and 90 percent band"></canvas>
+  </div>
+  <p class="muted">Median miss on held-out live protocols: see the evidence table.</p>
+</section>
+
+<section class="panel" id="evidence">
+  <h2>Evidence — every term tested out of sample</h2>
+  <p class="muted">A term ships only when it beats the base rate on both held-out tests. Rejected terms stay listed, with their numbers.</p>
+  <div class="tablewrap">
+    <table id="evidenceTable">
+      <caption>Value-model terms and odds-model terms with held-out numbers.</caption>
+      <thead>
+        <tr><th>Model</th><th>Term</th><th>Kept</th><th>Held-out</th><th>Note</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</section>
 </main>
+<footer class="foot">
+  <p>Token Radar v7 · snapshot data is in the page; no network calls are made. This page is not financial advice: a token may never launch, and an airdrop may be worth nothing.</p>
+</footer>
 <script src="../data.js"></script>
 <script src="app.js"></script>
 </body>

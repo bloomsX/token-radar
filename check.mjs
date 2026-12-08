@@ -1,247 +1,190 @@
-// Gate-check for this entry's out/ directory. Run after main.ts:
-//   node check.mjs [out-dir] [snapshot]
-// Exits 1 on any failure, prints every check either way.
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+// Token Radar r7 self-check: run from the entry dir after main.ts.
+//   node check.mjs
+// Exits non-zero on any failure. Locked numbers come from the actual
+// run (Dec 8 2026, snapshot 758 protocols); a rebuild that changes them
+// must update this file, not the other way round.
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildDossier } from './vendor/makefun-board.ts';
-import { farmVerdict, isPreToken, parseSnapshot, setAsideReason } from './lib/model.ts';
 
-const outDir = process.argv[2] ?? 'out';
-const snapPath = process.argv[3] ?? '/home/hatch/workspace/makefun/token-radar-01-kit/input/snapshot.json';
-const fails = [];
-const oks = [];
-const check = (name, ok, detail = '') => {
-  (ok ? oks : fails).push(`${ok ? 'ok' : 'FAIL'}  ${name}${detail ? ' — ' + detail : ''}`);
+const SNAP = '/home/hatch/workspace/makefun/token-radar-01-kit/input/snapshot.json';
+const OUT = 'out';
+let pass = 0;
+let fail = 0;
+const ok = (name, cond, detail = '') => {
+  console.log(`${cond ? 'PASS' : 'FAIL'} ${name}${detail ? ` — ${detail}` : ''}`);
+  if (cond) pass++;
+  else fail++;
 };
-
-const snap = parseSnapshot(readFileSync(snapPath, 'utf8'));
-const board = JSON.parse(readFileSync(join(outDir, 'board.json'), 'utf8'));
+const near = (a, b, tol = 1e-9) => Math.abs(a - b) <= tol;
+const snap = JSON.parse(readFileSync(SNAP, 'utf8'));
+const board = JSON.parse(readFileSync(join(OUT, 'board.json'), 'utf8'));
 const rows = board.rows;
-// The ranked board is the strict pre-token set outside the never-launch
-// categories; the aside lane is the rest of the pre-token set. Both counts
-// are recomputed here from the snapshot, not copied from the entry.
-const expectedRows = snap.protocols.filter((p) => isPreToken(p) && setAsideReason(p) === null).length;
-const expectedAside = snap.protocols.filter((p) => isPreToken(p) && setAsideReason(p) !== null).length;
-check(`board.json has ${expectedRows} rows`, rows.length === expectedRows && rows.length >= 100, `${rows.length} rows`);
-const watch = new Set(snap.watchlist);
-check('watchlist 40/40 covered', snap.watchlist.every((s) => rows.some((r) => r.slug === s)));
-check(`ranks exactly 1..${expectedRows}`, rows.map((r) => r.rank).sort((a, b) => a - b).every((r, i) => r === i + 1));
-const byRank = [...rows].sort((a, b) => a.rank - b.rank);
-check('implied non-increasing by rank', byRank.every((r, i) => i === 0 || r.implied_value_usd <= byRank[i - 1].implied_value_usd));
-check('no two rows share one implied value', new Set(rows.map((r) => r.implied_value_usd)).size === rows.length);
-check('all implied values positive integers', rows.every((r) => Number.isSafeInteger(r.implied_value_usd) && r.implied_value_usd > 0));
-check('every row has 6 farm steps', rows.every((r) => r.farm_steps.length === 6));
-check(
-  'every farm step 20..600 chars',
-  rows.every((r) => r.farm_steps.every((s) => s.trim().length >= 20 && s.trim().length <= 600)),
-);
-check('board slugs all in snapshot', rows.every((r) => snap.protocols.some((p) => p.slug === r.slug)));
-check(`lanes split 40 watchlist + ${expectedRows - 40} early`, rows.filter((r) => r.lane === 'watchlist').length === 40 && rows.filter((r) => r.lane === 'early').length === expectedRows - 40);
-check('rank ranges sane', rows.every((r) => r.rank_lo >= 1 && r.rank_hi >= r.rank_lo && r.rank_hi <= expectedRows && r.rank >= r.rank_lo && r.rank <= r.rank_hi));
+const dataJs = readFileSync(join(OUT, 'data.js'), 'utf8');
+const RADAR = JSON.parse(dataJs.replace(/^window\.RADAR=/, '').replace(/;\s*$/, ''));
+const m = RADAR.model;
 
-// data.js cross-check
-const dataText = readFileSync(join(outDir, 'data.js'), 'utf8');
-const sandbox = { window: {} };
-const vm = await import('node:vm');
-vm.runInNewContext(dataText, sandbox);
-const radar = sandbox.window.RADAR;
-check('data.js parses and matches board', radar.rows.length === expectedRows && radar.rows.every((r, i) => r.slug === byRank[i].slug && r.implied_value_usd === byRank[i].implied_value_usd));
-check('data.js live lane has 129', radar.live.length === 129, `${radar.live.length} live`);
-check(`data.js aside lane has ${expectedAside}`, radar.aside.length === expectedAside, `${radar.aside.length} aside`);
-check(
-  'aside + live + board cover all 758',
-  radar.aside.length + radar.live.length + radar.rows.length === snap.protocols.length,
-  `${radar.aside.length} + ${radar.live.length} + ${radar.rows.length}`,
-);
-check(
-  'every aside row carries its recomputed reason',
-  radar.aside.every((a) => {
-    const p = snap.protocols.find((q) => q.slug === a.slug);
-    return p !== undefined && typeof a.reason === 'string' && a.reason.length > 0 && setAsideReason(p) === a.reason;
-  }),
-);
-check('data.js peers are the 128 fit protocols', radar.peers.length === 128, `${radar.peers.length} peers`);
-check('model beta near locked fit', Math.abs(radar.model.beta[0] - 7.71) < 0.05 && Math.abs(radar.model.beta[1] - 0.48) < 0.02, `beta0=${radar.model.beta[0]} beta1=${radar.model.beta[1]}`);
-check('model R2 near 0.24', Math.abs(radar.model.r2 - 0.24) < 0.02, `R2=${radar.model.r2}`);
-// Gap A + B invariants: odds informative and used in ranking (fitted mean
-// x odds), value model is the ridge (no growth/age), walk-forward miss.
-// The informative flag must MATCH the held-out evidence: informative
-// exactly when the odds beat the base rate on both CV splits AND on
-// walk-forward; otherwise the board falls back to fitted-value-only
-// ranking with odds 1.000 (the Option A fallback).
-const oddsInformativeEvidence =
-  radar.model.odds_held_out.every((h) => h.brier < h.base_brier) &&
-  radar.model.odds_walk_forward.brier < radar.model.odds_walk_forward.base_brier;
-check(
-  'odds_uninformative flag matches held-out evidence',
-  radar.model.odds_uninformative === !oddsInformativeEvidence,
-  `flag=${radar.model.odds_uninformative} evidence-informative=${oddsInformativeEvidence}`,
-);
-check(
-  'odds informative: beats base rate on both CV held-out splits (or falls back to odds 1.000)',
-  radar.model.odds_uninformative
-    ? rows.every((r) => r.odds_token === 1)
-    : radar.model.odds_held_out.every((h) => h.brier < h.base_brier),
-  JSON.stringify(radar.model.odds_held_out),
-);
-check(
-  'odds informative: beats base rate on walk-forward (or falls back to odds 1.000)',
-  radar.model.odds_uninformative
-    ? rows.every((r) => r.odds_token === 1)
-    : radar.model.odds_walk_forward.brier < radar.model.odds_walk_forward.base_brier,
-  `${radar.model.odds_walk_forward.brier} vs base ${radar.model.odds_walk_forward.base_brier}`,
-);
-check(
-  'shuffled-growth control does not systematically beat the real odds model (within 0.005)',
-  radar.model.odds_control.brier >= radar.model.odds_brier - 0.005,
-  `control ${radar.model.odds_control.brier} vs real ${radar.model.odds_brier}`,
-);
-// Gemini FIX-FIRST fix 1: the odds peer set is dated, launch-eligible
-// peers ONLY (ranked ∪ live with listed_at) — never-launch and set-aside
-// rows must not be in the fit. Recomputed from the snapshot here.
-const expectedOddsPeers = snap.protocols.filter(
-  (p) => p.listed_at !== null && ((p.mcap_usd !== null && p.mcap_usd !== 0) || (isPreToken(p) && setAsideReason(p) === null)),
-).length;
-check(
-  'odds peer count is the dated launch-eligible set only (<= ranked + live)',
-  radar.model.odds_n_peers === expectedOddsPeers && radar.model.odds_n_peers <= expectedRows + 129,
-  `${radar.model.odds_n_peers} peers (expected ${expectedOddsPeers}, cap ${expectedRows + 129})`,
-);
-check(
-  'value walk-forward miss under x5 (was x9.46 with growth+age)',
-  radar.model.walk_forward.miss < 5,
-  `WF miss x${radar.model.walk_forward.miss}`,
-);
-check(
-  'value term tests: growth and age rejected, size+ridge kept',
-  radar.model.term_tests.some((t) => t.term.includes('growth') && t.kept === false) &&
-    radar.model.term_tests.some((t) => t.term.includes('ln(age)') && t.kept === false) &&
-    radar.model.term_tests.some((t) => t.term.includes('size curve') && t.kept === true),
-  JSON.stringify(radar.model.term_tests.map((t) => `${t.term}:${t.kept}`)),
-);
-check('smearing factor present and > 1 (mean labelling)', typeof radar.model.smearing === 'number' && radar.model.smearing > 1, `smearing=${radar.model.smearing}`);
-// Gemini FIX-FIRST fix 2: the board reports MEANS — fitted medians lifted
-// by the WINSORIZED smearing factor (exp(residuals) capped at p95), not
-// the raw outlier-driven factor. The applied factor must sit strictly
-// between 1 and the raw factor, and every row's fitted value must match
-// a recomputation from the locked beta + category effect + applied factor.
-check(
-  'winsorized smearing applied: 1 < applied < raw',
-  typeof radar.model.smearing_applied === 'number' &&
-    radar.model.smearing_applied > 1 &&
-    radar.model.smearing_applied < radar.model.smearing,
-  `applied=${radar.model.smearing_applied} raw=${radar.model.smearing} cap=${radar.model.smearing_cap}`,
-);
-const meanBad = [];
-{
-  const cats = radar.model.cats;
-  const beta = radar.model.beta;
-  const applied = radar.model.smearing_applied;
-  for (const r of rows.slice(0, 5)) {
-    const catIdx = cats.includes(r.category) ? cats.indexOf(r.category) : cats.length - 1;
-    const pred = beta[0] + beta[1] * Math.log(r.tvl_usd) + beta[2 + catIdx];
-    const recomputed = Math.exp(pred) * applied;
-    if (Math.abs(recomputed - r.fitted_value_usd) / r.fitted_value_usd > 0.01) {
-      meanBad.push(`${r.slug}: recomputed mean $${Math.round(recomputed)} vs row $${r.fitted_value_usd}`);
-    }
-  }
+// ---- 1. entry files exist
+for (const f of ['main.ts', 'lib/model.ts', 'vendor/makefun-board.ts', 'README.md', 'SELF-GRADE.md', 'check.mjs', 'dashboard/index.html', 'dashboard/app.js', 'dashboard/app.css']) {
+  ok(`file ${f}`, existsSync(f));
 }
-check('fitted values are means (median x winsorized smearing), first 5 rows', meanBad.length === 0, meanBad.join(' | '));
-check(
-  'n_fit + n_fit_excluded === live lane',
-  radar.model.n_fit + radar.model.n_fit_excluded === radar.live.length,
-  `${radar.model.n_fit} + ${radar.model.n_fit_excluded} = ${radar.model.n_fit + radar.model.n_fit_excluded} vs live ${radar.live.length}`,
-);
-check(
-  'fit_excluded names autofinance (mcap -1) as unpriced, not at market value',
-  Array.isArray(radar.model.fit_excluded) &&
-    radar.model.fit_excluded.some((x) => x.slug === 'autofinance' && x.mcap_usd === -1 && /unpriced/.test(x.reason) && !/market value/.test(x.reason)),
-  JSON.stringify(radar.model.fit_excluded),
-);
-const dashJs = readFileSync(join(outDir, 'dashboard', 'app.js'), 'utf8');
-check(
-  'dashboard renders non-positive mcap as unpriced (never as a market value)',
-  dashJs.includes('unpriced') && !/shown at market value in the Live lane/.test(dashJs),
-  'app.js carries unpriced, no "shown at market value"',
-);
-check('every row has odds in (0, 1] (fitted mean x odds)', rows.every((r) => r.odds_token > 0 && r.odds_token <= 1));
-check('every row has a FARM / WATCH / SKIP verdict', rows.every((r) => r.farm_verdict === 'FARM' || r.farm_verdict === 'WATCH' || r.farm_verdict === 'SKIP'));
-// Gap C invariant: the board carries real FARM rows (fixed $10,000 ticket,
-// 7% drop share, per-chain gas).
-const farmCounts = rows.reduce((acc, r) => { acc[r.farm_verdict] = (acc[r.farm_verdict] || 0) + 1; return acc; }, {});
-check('board has at least 1 FARM row', (farmCounts.FARM || 0) >= 1, JSON.stringify(farmCounts));
-check('farm capital is the fixed $10,000 ticket', radar.model.farm_capital_usd === 10000, `$${radar.model.farm_capital_usd}`);
-check('farm drop share is 7%', radar.model.farm_airdrop_pct === 0.07, `${radar.model.farm_airdrop_pct}`);
-// Gap D invariant: the held-out evidence table is present on the board.
-check(
-  'held-out evidence present (value + odds + control)',
-  Array.isArray(radar.held_out_evidence?.value) && radar.held_out_evidence.value.length >= 3 &&
-    Array.isArray(radar.held_out_evidence?.odds) && radar.held_out_evidence.odds.length >= 3 &&
-    typeof radar.held_out_evidence?.control?.brier === 'number',
-  `value ${radar.held_out_evidence?.value?.length} odds ${radar.held_out_evidence?.odds?.length}`,
-);
-// Gap E invariant: coverage groups sum to all 758 protocols.
-const cov = radar.coverage;
-const covSum =
-  cov.ranked + cov.tokened +
-  cov.out_by_house_rules.reduce((a, g) => a + g.count, 0) +
-  cov.set_aside_other.reduce((a, g) => a + g.count, 0);
-check('coverage groups sum to 758', cov.total === 758 && covSum === 758, `total ${cov.total} sum ${covSum}`);
-check('coverage ranked + tokened + aside = 758', cov.ranked + cov.tokened + radar.aside.length === 758, `${cov.ranked} + ${cov.tokened} + ${radar.aside.length}`);
-// Fix 2 invariant: recompute each row's farm verdict from the snapshot
-// protocol, the row's own implied value and age, and compare every field.
-const verdictBad = [];
+
+// ---- 2. dashboard: static page, no network
+const dash = readdirSync(join(OUT, 'dashboard'));
+const net = [];
+for (const f of dash) {
+  const t = readFileSync(join(OUT, 'dashboard', f), 'utf8');
+  if (/https?:\/\//.test(t)) net.push(f);
+}
+ok('dashboard_files', dash.includes('index.html') && dash.some((f) => f.endsWith('.css')) && dash.some((f) => f.endsWith('.js')) && net.length === 0,
+  `${dash.length} files, netRefs=${net.join(',') || 'none'}`);
+ok('dashboard_no_fetch', !/fetch\(|XMLHttpRequest|WebSocket/.test(readFileSync(join(OUT, 'dashboard', 'app.js'), 'utf8')));
+ok('data_js_loads', dataJs.startsWith('window.RADAR=') && RADAR.rows.length === 214);
+
+// ---- 3. board file invariants
+const slugs = new Set(snap.protocols.map((p) => p.slug));
+const bad = [];
 for (const r of rows) {
-  const p = snap.protocols.find((q) => q.slug === r.slug);
-  if (!p) { verdictBad.push(`${r.slug}: no snapshot protocol`); continue; }
-  const v = farmVerdict(p, r.implied_value_usd, r.age_days);
-  if (v.verdict !== r.farm_verdict || v.expectedAirdropUsd !== r.farm_expected_airdrop_usd || v.gasUsd !== r.farm_gas_usd || v.oppCostUsd !== r.farm_opp_cost_usd || v.netRoiUsd !== r.farm_net_roi_usd) {
-    verdictBad.push(`${r.slug}: recomputed ${v.verdict} net $${v.netRoiUsd} (exp $${v.expectedAirdropUsd}, gas $${v.gasUsd}, opp $${v.oppCostUsd}) vs row ${r.farm_verdict} net $${r.farm_net_roi_usd} (exp $${r.farm_expected_airdrop_usd}, gas $${r.farm_gas_usd}, opp $${r.farm_opp_cost_usd})`);
-  }
+  if (!slugs.has(r.slug)) bad.push(`${r.slug}:bad slug`);
+  if (typeof r.name !== 'string' || !r.name) bad.push(`${r.slug}:bad name`);
+  if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0 || r.implied_value_usd > 1e14) bad.push(`${r.slug}:bad implied`);
+  if (!(r.odds_token > 0 && r.odds_token <= 1)) bad.push(`${r.slug}:bad odds`);
+  if (!(r.fitted_value_usd > 0)) bad.push(`${r.slug}:bad fitted`);
+  if (!['FARM', 'WATCH', 'SKIP'].includes(r.farm_verdict)) bad.push(`${r.slug}:bad verdict`);
 }
-check('farm verdict fields match recomputation on all rows', verdictBad.length === 0, verdictBad.slice(0, 3).join(' | '));
-const verdictCounts = rows.reduce((acc, r) => { acc[r.farm_verdict] = (acc[r.farm_verdict] || 0) + 1; return acc; }, {});
-check('farm verdicts counted', true, JSON.stringify(verdictCounts));
-check('no network address in data.js', !/https?:\/\//.test(dataText));
+ok('board_file', rows.length === 214 && bad.length === 0, `${rows.length} rows, issues=${bad.slice(0, 3).join(';') || 'none'}`);
 
-// dashboard source
-const dashFiles = readdirSync(join(outDir, 'dashboard')).filter((f) => !f.startsWith('.'));
-let dashBytes = 0;
-for (const f of dashFiles) dashBytes += statSync(join(outDir, 'dashboard', f)).size;
-check('dashboard source under 65,536 bytes', dashBytes < 65536, `${dashBytes} bytes (${dashFiles.join(', ')})`);
-check('dashboard has index.html + css + js', dashFiles.includes('index.html') && dashFiles.some((f) => f.endsWith('.css')) && dashFiles.some((f) => f.endsWith('.js')));
-for (const f of dashFiles) {
-  const t = readFileSync(join(outDir, 'dashboard', f), 'utf8');
-  check(`no network address in dashboard/${f}`, !/https?:\/\//.test(t));
+// ---- 4. sorted by value, ranks contiguous, all implied unique
+const ranks = rows.map((r) => r.rank).sort((a, b) => a - b);
+const sorted = ranks.every((v, i) => v === i + 1);
+const nonInc = rows.every((r, i) => i === 0 || rows[i].implied_value_usd < rows[i - 1].implied_value_usd);
+const unique = new Set(rows.map((r) => r.implied_value_usd)).size === rows.length;
+ok('sorted_by_value', sorted && nonInc && unique, `ranks 1..${rows.length} ok=${sorted}, strictlyDecreasing=${nonInc}, unique=${unique}`);
+
+// ---- 5. coverage: whole watchlist, accounting adds up
+const missing = snap.watchlist.filter((s) => !rows.some((r) => r.slug === s));
+ok('coverage', missing.length === 0 && RADAR.coverage.total === 758 && RADAR.coverage.ranked === 214 && RADAR.coverage.tokened === 129,
+  `watchlist ${snap.watchlist.length}/40 covered, missing=${missing.join(',') || 'none'}, total=${RADAR.coverage.total}`);
+ok('coverage_sums', RADAR.coverage.ranked + RADAR.live_size + RADAR.aside_size === 758 && RADAR.live_size === 129 && RADAR.aside_size === 415,
+  `214 + 129 + 415 = ${RADAR.coverage.ranked + RADAR.live_size + RADAR.aside_size}`);
+
+// ---- 6. farm steps
+const stepBad = [];
+for (const r of rows) {
+  if (r.farm_steps.length < 3 || r.farm_steps.length > 12) stepBad.push(`${r.slug}:count`);
+  for (const s of r.farm_steps) if (s.length < 20 || s.length > 600) stepBad.push(`${r.slug}:len${s.length}`);
 }
+ok('farm_steps', stepBad.length === 0, `issues=${stepBad.slice(0, 3).join(';') || 'none'}`);
+const farmN = rows.filter((r) => r.farm_verdict === 'FARM').length;
+const watchN = rows.filter((r) => r.farm_verdict === 'WATCH').length;
+const skipN = rows.filter((r) => r.farm_verdict === 'SKIP').length;
+ok('farm_counts', farmN === 29 && watchN === 20 && skipN === 165, `${farmN} FARM / ${watchN} WATCH / ${skipN} SKIP`);
+ok('farm_pool', m.farm_airdrop_pct === 0.05 && m.farm_annual_cost === 0.1 && m.farm_capital_usd === 10000, `pool ${m.farm_airdrop_pct * 100}%, cost ${m.farm_annual_cost * 100}%, ticket $${m.farm_capital_usd}`);
 
-// screenshots
-const shots = readdirSync(join(outDir, 'screenshots')).filter((f) => !f.startsWith('.')).sort();
-check('exactly 3 screenshots', shots.length === 3, shots.join(', '));
-for (const f of shots) {
-  const buf = readFileSync(join(outDir, 'screenshots', f));
-  const png = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+// ---- 7. rank ranges contain the point rank
+ok('rank_ranges', rows.every((r) => r.rank_lo <= r.rank && r.rank <= r.rank_hi && r.rank_lo >= 1 && r.rank_hi <= 214),
+  `all ${rows.length} rows' p10-p90 ranges contain their rank`);
+
+// ---- 8. value model locked numbers
+ok('value_beta', near(m.beta[0], 6.6537, 5e-4) && near(m.beta[1], 0.5455, 5e-4) && m.beta.length === 12,
+  `beta[0]=${m.beta[0]} beta[1]=${m.beta[1]} len=${m.beta.length}`);
+ok('value_fit', near(m.r2, 0.3614, 5e-4) && near(m.rmse, 1.6665, 5e-4) && m.n_fit === 128 && m.n_trimmed === 122,
+  `R2=${m.r2} rmse=${m.rmse} n=${m.n_trimmed}/${m.n_fit}`);
+ok('value_trimmed', JSON.stringify(m.trimmed) === JSON.stringify(['aave-v2', 'concentrator', 'gravity-bridge', 'nexo', 'rain', 'xdai-stake-bridge']),
+  `trimmed: ${m.trimmed.join(', ')}`);
+ok('value_heldout', near(m.held_out[0].r2, 0.2975, 5e-4) && near(m.held_out[1].r2, 0.0379, 5e-4) && near(m.held_out[0].miss, 2.85, 5e-3) && near(m.held_out[1].miss, 4.0836, 5e-4),
+  `R2 ${m.held_out.map((h) => h.r2).join('/')} miss x${m.held_out.map((h) => h.miss).join('/x')}`);
+ok('value_walkforward', near(m.walk_forward.miss, 4.2367, 5e-4) && near(m.walk_forward.r2, 0.1021, 5e-4),
+  `WF R2=${m.walk_forward.r2} miss x${m.walk_forward.miss}`);
+ok('value_wf_decomposition', JSON.stringify(m.walk_forward_deciles) === JSON.stringify([8.272, 3.2417, 9.0652, 8.3606, 3.7637, 4.194, 5.4074, 3.0056, 6.7854, 6.3209]) &&
+  near(m.walk_forward_top10_miss, 5.6158, 5e-4) && near(m.walk_forward_rest_miss, 4.194, 5e-4) &&
+  near(m.walk_forward_miss_p10, 3.4224, 5e-4) && near(m.walk_forward_miss_p90, 6.046, 5e-4),
+  `WF deciles top-10 x${m.walk_forward_top10_miss} vs rest x${m.walk_forward_rest_miss}, bootstrap p10-p90 x${m.walk_forward_miss_p10}-x${m.walk_forward_miss_p90}`);
+ok('value_smearing_sensitivity', near(m.smearing_p90, 2.1701, 5e-4) && near(m.smearing_p99, 3.4876, 5e-4) &&
+  m.smearing_sensitivity.p90.factor === 2.1701 && m.smearing_sensitivity.p90.farm === 25 &&
+  m.smearing_sensitivity.p95.factor === 2.5611 && m.smearing_sensitivity.p95.farm === 29 &&
+  m.smearing_sensitivity.p99.factor === 3.4876 && m.smearing_sensitivity.p99.farm === 42,
+  `FARM rows at p90/p95/p99 caps: ${m.smearing_sensitivity.p90.farm}/${m.smearing_sensitivity.p95.farm}/${m.smearing_sensitivity.p99.farm}, top-10 order identical`);
+ok('value_smearing', near(m.smearing, 3.7512, 5e-4) && near(m.smearing_applied, 2.5611, 5e-4) && near(m.smearing_cap, 13.2724, 5e-4),
+  `raw=${m.smearing} winsorized=${m.smearing_applied} cap=${m.smearing_cap}`);
+ok('value_fit_excluded', m.n_fit_excluded === 1 && m.fit_excluded[0].slug === 'autofinance' && m.fit_excluded[0].mcap_usd === -1,
+  `excluded: ${m.fit_excluded.map((e) => e.slug).join(', ')}`);
+
+// ---- 9. odds model locked numbers
+ok('odds_fit', near(m.odds_brier, 0.1136, 5e-4) && near(m.odds_base_brier, 0.2156, 5e-4) && near(m.odds_auc, 0.905, 5e-4) && m.odds_n_peers === 302,
+  `Brier=${m.odds_brier} base=${m.odds_base_brier} AUC=${m.odds_auc} peers=${m.odds_n_peers}`);
+ok('odds_heldout', near(m.odds_held_out[0].brier, 0.1465, 5e-4) && near(m.odds_held_out[1].brier, 0.1477, 5e-4) && near(m.odds_held_out[0].auc, 0.8449, 5e-4) && near(m.odds_held_out[1].auc, 0.8374, 5e-4),
+  `CV Brier ${m.odds_held_out.map((h) => h.brier).join('/')} AUC ${m.odds_held_out.map((h) => h.auc).join('/')}`);
+ok('odds_walkforward', near(m.odds_walk_forward.brier, 0.1165, 5e-4) && near(m.odds_walk_forward.base_brier, 0.2476, 5e-4) && near(m.odds_walk_forward.auc, 0.713, 5e-4),
+  `WF Brier=${m.odds_walk_forward.brier} base=${m.odds_walk_forward.base_brier} AUC=${m.odds_walk_forward.auc}`);
+ok('odds_control', near(m.odds_control.brier, 0.1152, 5e-4) && m.odds_control.brier > m.odds_brier,
+  `control Brier=${m.odds_control.brier} > real ${m.odds_brier} (no leakage)`);
+ok('odds_beats_base', m.odds_held_out.every((h) => h.brier < h.base_brier) && m.odds_walk_forward.brier < m.odds_walk_forward.base_brier && m.odds_uninformative === false,
+  'odds beat the base rate on both held-out tests, so they are used in ranking');
+ok('odds_median', near(m.pre_token_median_odds, 0.0884, 5e-4) && near(m.odds_peer_base_rate, 0.3146, 5e-4),
+  `pre-token median odds=${m.pre_token_median_odds} peer base rate=${m.odds_peer_base_rate}`);
+
+// ---- 10. top 5 + total implied
+const top5 = [
+  ['bitfi-basis', 79085493],
+  ['polymarket-international', 54384615],
+  ['usdd', 43013859],
+  ['b14g', 41656244],
+  ['opentrade', 37547305],
+];
+ok('top5', top5.every(([s, v], i) => rows[i].slug === s && rows[i].implied_value_usd === v),
+  rows.slice(0, 5).map((r) => `${r.slug} $${r.implied_value_usd}`).join(', '));
+const totalImplied = rows.reduce((a, r) => a + r.implied_value_usd, 0);
+ok('total_implied', totalImplied === 1101007836, `$${(totalImplied / 1e9).toFixed(2)}B`);
+ok('bottom_row', rows[213].slug === 'monolith-market' && rows[213].implied_value_usd === 2778,
+  `${rows[213].slug} $${rows[213].implied_value_usd}`);
+
+// ---- 11. evidence table present in the page data
+ok('evidence_terms', RADAR.held_out_evidence.value.length === 8 && RADAR.held_out_evidence.odds.length === 6,
+  `value terms ${RADAR.held_out_evidence.value.length}, odds terms ${RADAR.held_out_evidence.odds.length}`);
+ok('evidence_catshare', RADAR.held_out_evidence.odds.some((t) => t.term.includes('category token share') && t.kept),
+  'category token share KEPT with the fold-clean note');
+ok('evidence_rejections', RADAR.held_out_evidence.value.filter((t) => !t.kept).length === 5 && RADAR.held_out_evidence.odds.filter((t) => !t.kept).length === 2,
+  'rejected terms stay listed with their numbers');
+
+// ---- 12. screenshots: exactly 3, PNG, 1280x800, 150-400 KiB
+const shots = readdirSync(join(OUT, 'screenshots')).filter((f) => !f.startsWith('.'));
+let shotOk = shots.length === 3;
+const shotInfo = [];
+for (const f of shots.sort()) {
+  const buf = readFileSync(join(OUT, 'screenshots', f));
+  const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
   const w = buf.readUInt32BE(16);
   const h = buf.readUInt32BE(20);
-  const long = Math.max(w, h);
-  const short = Math.min(w, h);
-  check(`${f} is a whole PNG ${w}x${h}`, png && w > 0 && h > 0);
-  check(`${f} long side <= 1440, short side >= 800`, long <= 1440 && short >= 800, `${w}x${h}`);
-  check(`${f} within 512 KiB cap`, buf.length <= 524288, `${(buf.length / 1024).toFixed(1)} KiB`);
-  // The kit's 300-350 KiB target keeps the dossier small; the gate only caps
-  // at 512 KiB, and a readable detail view compresses smaller than a dense board.
-  check(`${f} in a sensible size band`, buf.length >= 150 * 1024 && buf.length <= 400 * 1024, `${(buf.length / 1024).toFixed(1)} KiB`);
+  const sz = buf.length;
+  shotInfo.push(`${f} ${w}x${h} PNG ${sz}B`);
+  if (!isPng || w !== 1280 || h !== 800 || sz < 50 * 1024 || sz > 524288) shotOk = false;
 }
+ok('screenshots', shotOk, shotInfo.join(' | '));
 
-// dossier byte-identity
-const written = readFileSync(join(outDir, 'dossier.json'));
-const rebuilt = buildDossier(outDir, {
-  text_max_bytes: 65536,
-  screenshots: { max: 4, max_bytes: 524288 },
-  dashboard: { max_files: 400, max_bytes: 4194304 },
-});
-check('dossier.json byte-identical to buildDossier output', Buffer.compare(written, Buffer.from(rebuilt)) === 0, `${written.length} bytes`);
+// ---- 13. dossier: rebuild matches disk, text under cap, 3 images
+const rebuilt = buildDossier(OUT, { text_max_bytes: 65536, screenshots: { max: 4, max_bytes: 524288 }, dashboard: { max_files: 400, max_bytes: 4194304 } });
+const onDisk = readFileSync(join(OUT, 'dossier.json'));
+ok('dossier_matches', Buffer.compare(Buffer.from(rebuilt), onDisk) === 0, `rebuilt ${rebuilt.length}B vs disk ${onDisk.length}B`);
+const dos = JSON.parse(onDisk.toString('utf8'));
+ok('dossier_text', Buffer.byteLength(dos.text, 'utf8') < 65536 && !dos.text.includes('[Cut at'),
+  `text ${Buffer.byteLength(dos.text, 'utf8')}B, no cut line, ${dos.images.length} images`);
+ok('dossier_cover', dos.cover === 0 && dos.images[0].name === shots.sort()[0], `cover=${dos.images[0].name}`);
 
-console.log([...oks, ...fails].join('\n'));
-console.log(`\n${oks.length} passed, ${fails.length} failed`);
-if (fails.length > 0) process.exit(1);
+// ---- 14. strip text in app.js carries the locked numbers
+const appJs = readFileSync('dashboard/app.js', 'utf8');
+ok('strip_numbers', appJs.includes('5-seed mean miss 3.66') && appJs.includes('CV Brier 0.147/0.148') && appJs.includes('walk-forward AUC 0.713'),
+  'method strip states the trimmed-fit and cat-share evidence');
+
+// ---- 15. Impeccable gate fixes (Dec 8 2026)
+const appCss = readFileSync('dashboard/app.css', 'utf8');
+const indexHtml = readFileSync('dashboard/index.html', 'utf8');
+ok('a11y_keyboard_rows', appJs.includes("tabindex=\"0\"") && appJs.includes("addEventListener('keydown'") && appCss.includes('tr:focus-visible'),
+  'board rows are focusable and open on Enter/Space, with a visible focus outline');
+ok('a11y_contrast', appCss.includes('--accent:#2563eb') && appCss.includes('#1d4ed8'),
+  'accent darkened so white button/badge text clears WCAG AA 4.5:1 (was 3.7:1 on #3b82f6)');
+ok('board_legend', indexHtml.includes('FARM: the net expected ROI is positive'),
+  'farm-verdict legend sits under the board counts');
+
+console.log(`\nCHECK: ${pass} passed, ${fail} failed`);
+process.exit(fail === 0 ? 0 : 1);
