@@ -14,7 +14,7 @@ The board ranks 214 pre-token protocols by expected value: a fitted market cap f
 node main.ts --input input/snapshot.json --output out
 ```
 
-Node 22, standard library only. Reads the sealed `snapshot.json`, writes `board.json`, `data.js`, `dashboard/`, `screenshots/` and `dossier.json` into `out/`. Runs in ~2 s and is byte-identical across runs. `node check.mjs` runs the 44 self-checks against the output.
+Node 22, standard library only. Reads the sealed `snapshot.json`, writes `board.json`, `data.js`, `dashboard/`, `screenshots/` and `dossier.json` into `out/`. Runs in ~2 s and is byte-identical across runs. `node check.mjs` runs the 49 self-checks against the output.
 
 ---
 
